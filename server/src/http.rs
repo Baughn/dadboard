@@ -1,0 +1,726 @@
+use std::sync::Arc;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, broadcast};
+
+use crate::alerts::{AlertEngine, AlertSink};
+use crate::db::{Database, FamilyContact, NewEvent, NewMessage, NewSituation};
+use crate::tv::TvController;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerToTabletMsg {
+    SyncNow,
+    BundleAvailable { manifest_seq: u64, version: String },
+    RollbackTo { version: String },
+    ForceFactory,
+    RequestScreenshot,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TabletToServerMsg {
+    Heartbeat {
+        active_version: Option<String>,
+        active_slot: Option<String>,
+        mode: Option<String>,
+        battery_pct: Option<i32>,
+        battery_temp_c: Option<f32>,
+        blacklisted_versions: Option<Vec<String>>,
+    },
+    TrialBlacklisted {
+        version: String,
+        reason: String,
+    },
+    TapActivity,
+    ScreenshotResult {
+        jpeg_b64: Option<String>,
+        paused_for_privacy: Option<bool>,
+    },
+}
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub tv: Arc<TvController>,
+    pub alerts: Arc<Mutex<AlertEngine>>,
+    pub alert_sink: Arc<dyn AlertSink>,
+    pub tablet_token: String,
+    pub family_contacts: Vec<FamilyContact>,
+    pub ws_tx: broadcast::Sender<ServerToTabletMsg>,
+}
+
+impl AppState {
+    pub fn notify_tablet(&self, msg: ServerToTabletMsg) {
+        let _ = self.ws_tx.send(msg);
+    }
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        // Family curation UI (behind Caddy + Authelia in prod)
+        .route("/", get(family_ui_html))
+        .route("/api/family/overview", get(family_overview))
+        .route("/api/family/situations", post(family_create_situation))
+        .route("/api/family/situations/{id}", delete(family_delete_situation))
+        .route("/api/family/events", post(family_create_event))
+        .route("/api/family/events/{id}", delete(family_delete_event))
+        .route("/api/family/messages", post(family_create_message))
+        .route("/api/family/messages/{id}/approve", post(family_approve_message))
+        .route("/api/family/screenshot", get(family_get_screenshot))
+        .route("/api/family/tablet/command", post(family_tablet_command))
+        .route("/api/family/tv/tune/{channel}", post(family_tv_tune))
+        .route("/api/family/tv/escape", post(family_tv_escape))
+        .route("/api/family/tv/status", get(family_tv_status))
+        // Tablet :ops API (per-device Bearer token)
+        .route("/api/tablet/ws", get(tablet_ws_upgrade))
+        .route("/api/tablet/board", get(tablet_board))
+        .route("/api/tablet/manifest", get(tablet_manifest))
+        .route("/api/tablet/bundles/{seq}", get(tablet_bundle_zip))
+        .route("/api/tablet/ack/{kind}/{id}", post(tablet_ack))
+        .route("/api/tablet/tv/tune/{channel}", post(tablet_tv_tune))
+        .route("/api/tablet/tv/escape", post(tablet_tv_escape))
+        .route("/api/tablet/tv/status", get(tablet_tv_status))
+        .with_state(state)
+}
+
+fn check_tablet_auth(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let token = auth.strip_prefix("Bearer ").unwrap_or("");
+    if !expected.is_empty() && constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn family_user(headers: &HeaderMap) -> String {
+    headers
+        .get("Remote-User")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Familie")
+        .to_string()
+}
+
+async fn tablet_ws_upgrade(
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, StatusCode> {
+    check_tablet_auth(&headers, &state.tablet_token)?;
+    Ok(ws.on_upgrade(move |socket| handle_tablet_ws(socket, state)))
+}
+
+async fn handle_tablet_ws(socket: WebSocket, state: Arc<AppState>) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut rx = state.ws_tx.subscribe();
+
+    let send_task = tokio::spawn(async move {
+        while let Ok(cmd) = rx.recv().await {
+            if let Ok(json) = serde_json::to_string(&cmd) {
+                if sender.send(Message::Text(json.into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = receiver.next().await {
+        if let Message::Text(text) = msg {
+            if let Ok(parsed) = serde_json::from_str::<TabletToServerMsg>(&text) {
+                let now = Utc::now().timestamp();
+                match parsed {
+                    TabletToServerMsg::Heartbeat {
+                        active_version,
+                        active_slot,
+                        mode,
+                        battery_pct,
+                        battery_temp_c,
+                        blacklisted_versions,
+                    } => {
+                        let _ = state.db.record_telemetry(
+                            now,
+                            active_version.as_deref(),
+                            active_slot.as_deref(),
+                            mode.as_deref(),
+                            battery_pct,
+                            battery_temp_c,
+                            blacklisted_versions.as_deref(),
+                        );
+                        let recovered = {
+                            let mut eng = state.alerts.lock().await;
+                            eng.on_heartbeat(now)
+                        };
+                        if let Some(ev) = recovered {
+                            let _ = state.alert_sink.send(&ev).await;
+                        }
+                    }
+                    TabletToServerMsg::TrialBlacklisted { version, reason } => {
+                        let ev = {
+                            let mut eng = state.alerts.lock().await;
+                            eng.on_trial_blacklisted(version, reason)
+                        };
+                        let _ = state.alert_sink.send(&ev).await;
+                    }
+                    TabletToServerMsg::TapActivity => {
+                        let _ = state.db.record_tap_activity(now);
+                    }
+                    TabletToServerMsg::ScreenshotResult {
+                        jpeg_b64,
+                        paused_for_privacy,
+                    } => {
+                        if paused_for_privacy == Some(true) {
+                            tracing::info!("Tablet paused PixelCopy for privacy (PIN/Wi-Fi screen)");
+                        } else if let Some(b64) = jpeg_b64 {
+                            if let Ok(bytes) = B64.decode(b64.trim()) {
+                                let _ = state.db.save_screenshot(now, &bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    send_task.abort();
+}
+
+async fn tablet_board(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<crate::db::BoardSnapshot>, StatusCode> {
+    check_tablet_auth(&headers, &state.tablet_token)?;
+    let now = Utc::now().timestamp();
+    let snap = state
+        .db
+        .board_snapshot(now, state.family_contacts.clone())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(snap))
+}
+
+#[derive(Serialize)]
+struct ManifestResponse {
+    manifest_seq: u64,
+    version: String,
+    min_shell_version: u32,
+    manifest_json: String,
+    manifest_sig_b64: String,
+    zip_sha256: String,
+    zip_url: String,
+}
+
+async fn tablet_manifest(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<ManifestResponse>, StatusCode> {
+    check_tablet_auth(&headers, &state.tablet_token)?;
+    let bundle = state
+        .db
+        .latest_bundle()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(ManifestResponse {
+        manifest_seq: bundle.manifest_seq,
+        version: bundle.version,
+        min_shell_version: bundle.min_shell_version,
+        manifest_json: bundle.manifest_json,
+        manifest_sig_b64: bundle.manifest_sig_b64,
+        zip_sha256: bundle.zip_sha256,
+        zip_url: format!("/api/tablet/bundles/{}", bundle.manifest_seq),
+    }))
+}
+
+async fn tablet_bundle_zip(
+    headers: HeaderMap,
+    Path(seq): Path<u64>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, StatusCode> {
+    check_tablet_auth(&headers, &state.tablet_token)?;
+    let bundle = state
+        .db
+        .get_bundle_by_seq(seq)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/zip")],
+        bundle.zip_bytes,
+    )
+        .into_response())
+}
+
+async fn tablet_ack(
+    headers: HeaderMap,
+    Path((kind, id)): Path<(String, i64)>,
+    State(state): State<Arc<AppState>>,
+) -> Result<StatusCode, StatusCode> {
+    check_tablet_auth(&headers, &state.tablet_token)?;
+    let now = Utc::now().timestamp();
+    let updated = state
+        .db
+        .ack_item(&kind, id, now)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if updated {
+        state.notify_tablet(ServerToTabletMsg::SyncNow);
+        Ok(StatusCode::OK)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+async fn tablet_tv_tune(
+    headers: HeaderMap,
+    Path(channel): Path<u16>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<crate::tv::TvStatus>, StatusCode> {
+    check_tablet_auth(&headers, &state.tablet_token)?;
+    let _ = state.db.record_tap_activity(Utc::now().timestamp());
+    match state.tv.tune_channel(channel).await {
+        Ok(status) => Ok(Json(status)),
+        Err(e) if e.to_string().contains("tv_busy") => Err(StatusCode::TOO_MANY_REQUESTS),
+        Err(_) => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn tablet_tv_escape(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<crate::tv::TvStatus>, StatusCode> {
+    check_tablet_auth(&headers, &state.tablet_token)?;
+    let _ = state.db.record_tap_activity(Utc::now().timestamp());
+    match state.tv.back_to_live_tv().await {
+        Ok(status) => Ok(Json(status)),
+        Err(e) if e.to_string().contains("tv_busy") => Err(StatusCode::TOO_MANY_REQUESTS),
+        Err(_) => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn tablet_tv_status(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<crate::tv::TvStatus>, StatusCode> {
+    check_tablet_auth(&headers, &state.tablet_token)?;
+    Ok(Json(state.tv.status().await))
+}
+
+// --- Family Curation API ---
+
+#[derive(Serialize)]
+struct FamilyOverview {
+    board: crate::db::BoardSnapshot,
+    all_situations: Vec<crate::db::Situation>,
+    all_messages: Vec<crate::db::BoardMessage>,
+    telemetry: crate::db::TabletTelemetry,
+    tv_status: crate::tv::TvStatus,
+}
+
+async fn family_overview(State(state): State<Arc<AppState>>) -> Result<Json<FamilyOverview>, StatusCode> {
+    let now = Utc::now().timestamp();
+    let board = state
+        .db
+        .board_snapshot(now, state.family_contacts.clone())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let all_situations = state
+        .db
+        .list_all_situations()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let all_messages = state
+        .db
+        .list_all_messages()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let telemetry = state
+        .db
+        .get_telemetry()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let tv_status = state.tv.status().await;
+
+    Ok(Json(FamilyOverview {
+        board,
+        all_situations,
+        all_messages,
+        telemetry,
+        tv_status,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateSituationReq {
+    title: String,
+    status_badge: String,
+    reassurance: String,
+    expires_at: i64,
+}
+
+async fn family_create_situation(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateSituationReq>,
+) -> Result<Json<crate::db::Situation>, (StatusCode, String)> {
+    let now = Utc::now().timestamp();
+    let created = state
+        .db
+        .create_situation(
+            &NewSituation {
+                title: req.title,
+                status_badge: req.status_badge,
+                reassurance: req.reassurance,
+                expires_at: req.expires_at,
+                created_by: family_user(&headers),
+            },
+            now,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.notify_tablet(ServerToTabletMsg::SyncNow);
+    Ok(Json(created))
+}
+
+async fn family_delete_situation(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+) -> Result<StatusCode, StatusCode> {
+    let deleted = state
+        .db
+        .delete_situation(id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if deleted {
+        state.notify_tablet(ServerToTabletMsg::SyncNow);
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateEventReq {
+    title: String,
+    starts_at: i64,
+    ends_at: Option<i64>,
+    notes: String,
+}
+
+async fn family_create_event(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateEventReq>,
+) -> Result<Json<crate::db::ScheduleEvent>, (StatusCode, String)> {
+    let now = Utc::now().timestamp();
+    let ev = state
+        .db
+        .create_event(
+            &NewEvent {
+                title: req.title,
+                starts_at: req.starts_at,
+                ends_at: req.ends_at,
+                notes: req.notes,
+                created_by: family_user(&headers),
+            },
+            now,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.notify_tablet(ServerToTabletMsg::SyncNow);
+    Ok(Json(ev))
+}
+
+async fn family_delete_event(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+) -> Result<StatusCode, StatusCode> {
+    let deleted = state
+        .db
+        .delete_event(id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if deleted {
+        state.notify_tablet(ServerToTabletMsg::SyncNow);
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+async fn family_create_message(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<NewMessage>,
+) -> Result<Json<crate::db::BoardMessage>, (StatusCode, String)> {
+    let msg = state
+        .db
+        .create_message(&req)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if msg.approved {
+        state.notify_tablet(ServerToTabletMsg::SyncNow);
+    }
+    Ok(Json(msg))
+}
+
+#[derive(Deserialize)]
+struct ApproveReq {
+    approved: bool,
+}
+
+async fn family_approve_message(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ApproveReq>,
+) -> Result<StatusCode, StatusCode> {
+    let ok = state
+        .db
+        .set_message_approved(id, req.approved)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if ok {
+        state.notify_tablet(ServerToTabletMsg::SyncNow);
+        Ok(StatusCode::OK)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+async fn family_get_screenshot(State(state): State<Arc<AppState>>) -> Result<Response, StatusCode> {
+    let Some((_, bytes)) = state
+        .db
+        .get_screenshot()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response())
+}
+
+async fn family_tablet_command(
+    State(state): State<Arc<AppState>>,
+    Json(cmd): Json<ServerToTabletMsg>,
+) -> StatusCode {
+    state.notify_tablet(cmd);
+    StatusCode::ACCEPTED
+}
+
+async fn family_tv_tune(
+    Path(channel): Path<u16>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<crate::tv::TvStatus>, StatusCode> {
+    match state.tv.tune_channel(channel).await {
+        Ok(st) => Ok(Json(st)),
+        Err(e) if e.to_string().contains("tv_busy") => Err(StatusCode::TOO_MANY_REQUESTS),
+        Err(_) => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn family_tv_escape(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<crate::tv::TvStatus>, StatusCode> {
+    match state.tv.back_to_live_tv().await {
+        Ok(st) => Ok(Json(st)),
+        Err(e) if e.to_string().contains("tv_busy") => Err(StatusCode::TOO_MANY_REQUESTS),
+        Err(_) => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn family_tv_status(State(state): State<Arc<AppState>>) -> Json<crate::tv::TvStatus> {
+    Json(state.tv.status().await)
+}
+
+async fn family_ui_html() -> Html<&'static str> {
+    Html(include_str!("family_ui.html"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alerts::{AlertEvent, AlertSink};
+    use crate::bundle::{generate_signing_key, pack_and_sign_bundle};
+    use crate::db::StoredBundle;
+    use crate::tv::DisabledAdbTransport;
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::collections::BTreeMap;
+    use tower::ServiceExt;
+
+    struct RecordingSink(Mutex<Vec<AlertEvent>>);
+
+    #[async_trait]
+    impl AlertSink for RecordingSink {
+        async fn send(&self, event: &AlertEvent) -> anyhow::Result<()> {
+            self.0.lock().await.push(event.clone());
+            Ok(())
+        }
+    }
+
+    fn test_app() -> (Router, Arc<AppState>, Arc<RecordingSink>) {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let tv = Arc::new(TvController::new(Arc::new(DisabledAdbTransport)));
+        let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let (ws_tx, _) = broadcast::channel(32);
+        let state = Arc::new(AppState {
+            db,
+            tv,
+            alerts: Arc::new(Mutex::new(AlertEngine::new())),
+            alert_sink: sink.clone(),
+            tablet_token: "super-secret-tablet-token".into(),
+            family_contacts: vec![],
+            ws_tx,
+        });
+        (build_router(state.clone()), state, sink)
+    }
+
+    #[tokio::test]
+    async fn tablet_endpoints_require_valid_bearer_token() {
+        let (app, _, _) = test_app();
+
+        // Missing auth -> 401
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/tablet/board").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong token -> 401
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/tablet/board")
+                    .header(header::AUTHORIZATION, "Bearer wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid token -> 200
+        let resp = app
+            .oneshot(
+                Request::get("/api/tablet/board")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-tablet-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn family_creates_situation_and_tablet_receives_and_acks_it() {
+        let (app, _, _) = test_app();
+        let future = Utc::now().timestamp() + 86_400;
+
+        let create_body = serde_json::json!({
+            "title": "Oslo-tur 28. des",
+            "status_badge": "✓ Billett er allerede kjøpt",
+            "reassurance": "Kjøpt av Søster. Alt er ordnet.",
+            "expires_at": future
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/family/situations")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("Remote-User", "Svein")
+                    .body(Body::from(create_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Tablet fetches board
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/tablet/board")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-tablet-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let snap: crate::db::BoardSnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(snap.situations.len(), 1);
+        let sit_id = snap.situations[0].id;
+        assert_eq!(snap.situations[0].acked_at, None);
+
+        // Dad taps "Fint, har sett det"
+        let ack_resp = app
+            .oneshot(
+                Request::post(format!("/api/tablet/ack/situation/{sit_id}"))
+                    .header(header::AUTHORIZATION, "Bearer super-secret-tablet-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn tablet_downloads_latest_signed_bundle() {
+        let (app, state, _) = test_app();
+        let sk = generate_signing_key();
+        let files = BTreeMap::from([("index.html".into(), b"<h1>Hei</h1>".to_vec())]);
+        let signed = pack_and_sign_bundle(&files, "v1", 1, 1, 1766500000, &sk).unwrap();
+        state
+            .db
+            .store_bundle(&StoredBundle {
+                manifest_seq: 1,
+                version: "v1".into(),
+                min_shell_version: 1,
+                manifest_json: signed.manifest_json.clone(),
+                manifest_sig_b64: signed.manifest_sig_b64.clone(),
+                zip_sha256: signed.zip_sha256.clone(),
+                zip_bytes: signed.zip_bytes.clone(),
+                created_at: 1766500000,
+            })
+            .unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/tablet/manifest")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-tablet-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let zip_resp = app
+            .oneshot(
+                Request::get("/api/tablet/bundles/1")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-tablet-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zip_resp.status(), StatusCode::OK);
+        let zip_bytes = axum::body::to_bytes(zip_resp.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(zip_bytes.as_ref(), signed.zip_bytes.as_slice());
+    }
+}

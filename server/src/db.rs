@@ -1,0 +1,829 @@
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Situation {
+    pub id: i64,
+    pub title: String,
+    pub status_badge: String,
+    pub reassurance: String,
+    pub expires_at: i64,
+    pub created_by: String,
+    pub created_at: i64,
+    pub acked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewSituation {
+    pub title: String,
+    pub status_badge: String,
+    pub reassurance: String,
+    pub expires_at: i64,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleEvent {
+    pub id: i64,
+    pub title: String,
+    pub starts_at: i64,
+    pub ends_at: Option<i64>,
+    pub notes: String,
+    pub created_by: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewEvent {
+    pub title: String,
+    pub starts_at: i64,
+    pub ends_at: Option<i64>,
+    pub notes: String,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardMessage {
+    pub id: i64,
+    pub kind: String, // "family_note" | "email"
+    pub sender: String,
+    pub subject: String,
+    pub summary: String,
+    pub body: String,
+    pub received_at: i64,
+    pub approved: bool,
+    pub acked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewMessage {
+    pub kind: String,
+    pub sender: String,
+    pub subject: String,
+    pub summary: String,
+    pub body: String,
+    pub received_at: i64,
+    pub approved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvChannel {
+    pub number: u16,
+    pub name: String,
+    pub logo_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardSnapshot {
+    pub generated_at: i64,
+    pub content_hash: String,
+    pub night_dim_start_hour: u8,
+    pub night_dim_end_hour: u8,
+    pub night_dim_end_minute: u8,
+    pub situations: Vec<Situation>,
+    pub events: Vec<ScheduleEvent>,
+    pub messages: Vec<BoardMessage>,
+    pub tv_channels: Vec<TvChannel>,
+    pub family_contacts: Vec<FamilyContact>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FamilyContact {
+    pub name: String,
+    pub phone: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TabletTelemetry {
+    pub last_heartbeat_at: Option<i64>,
+    pub last_tap_at: Option<i64>,
+    pub active_version: Option<String>,
+    pub active_slot: Option<String>,
+    pub mode: Option<String>,
+    pub battery_pct: Option<i32>,
+    pub battery_temp_c: Option<f32>,
+    pub blacklisted_versions: Vec<String>,
+    pub last_screenshot_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredBundle {
+    pub manifest_seq: u64,
+    pub version: String,
+    pub min_shell_version: u32,
+    pub manifest_json: String,
+    pub manifest_sig_b64: String,
+    pub zip_sha256: String,
+    pub zip_bytes: Vec<u8>,
+    pub created_at: i64,
+}
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)
+            .with_context(|| format!("open sqlite database {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("open in-memory sqlite")?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000i64)?;
+
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS situations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                status_badge TEXT NOT NULL,
+                reassurance TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                acked_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                starts_at INTEGER NOT NULL,
+                ends_at INTEGER,
+                notes TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL CHECK(kind IN ('family_note', 'email')),
+                sender TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                body TEXT NOT NULL,
+                received_at INTEGER NOT NULL,
+                approved INTEGER NOT NULL DEFAULT 0,
+                acked_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS allowed_senders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pattern TEXT NOT NULL UNIQUE,
+                label TEXT NOT NULL,
+                added_by TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tv_channels (
+                number INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                logo_key TEXT NOT NULL,
+                sort_order INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tablet_telemetry (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                last_heartbeat_at INTEGER,
+                last_tap_at INTEGER,
+                active_version TEXT,
+                active_slot TEXT,
+                mode TEXT,
+                battery_pct INTEGER,
+                battery_temp_c REAL,
+                blacklisted_json TEXT NOT NULL DEFAULT '[]',
+                last_screenshot_at INTEGER,
+                last_screenshot_jpeg BLOB
+            );
+
+            CREATE TABLE IF NOT EXISTS bundles (
+                manifest_seq INTEGER PRIMARY KEY,
+                version TEXT NOT NULL,
+                min_shell_version INTEGER NOT NULL,
+                manifest_json TEXT NOT NULL,
+                manifest_sig_b64 TEXT NOT NULL,
+                zip_sha256 TEXT NOT NULL,
+                zip_bytes BLOB NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            INSERT OR IGNORE INTO tablet_telemetry (id) VALUES (1);
+            "#,
+        )?;
+
+        // Seed default Norwegian TV channels if table is empty
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM tv_channels", [], |r| r.get(0))?;
+        if count == 0 {
+            let defaults = [
+                (1u16, "NRK1", "nrk1", 1),
+                (2, "NRK2", "nrk2", 2),
+                (3, "TV 2", "tv2", 3),
+                (4, "TVNorge", "tvnorge", 4),
+                (5, "NRK3", "nrk3", 5),
+            ];
+            for (num, name, logo, ord) in defaults {
+                conn.execute(
+                    "INSERT INTO tv_channels (number, name, logo_key, sort_order) VALUES (?1, ?2, ?3, ?4)",
+                    params![num, name, logo, ord],
+                )?;
+            }
+        }
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn create_situation(&self, input: &NewSituation, now: i64) -> Result<Situation> {
+        if input.title.trim().is_empty() || input.status_badge.trim().is_empty() {
+            bail!("title and status_badge are required");
+        }
+        if input.expires_at <= now {
+            bail!("expires_at must be in the future (mandatory auto-expiry)");
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO situations (title, status_badge, reassurance, expires_at, created_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                input.title.trim(),
+                input.status_badge.trim(),
+                input.reassurance.trim(),
+                input.expires_at,
+                input.created_by.trim(),
+                now
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(Situation {
+            id,
+            title: input.title.trim().to_string(),
+            status_badge: input.status_badge.trim().to_string(),
+            reassurance: input.reassurance.trim().to_string(),
+            expires_at: input.expires_at,
+            created_by: input.created_by.trim().to_string(),
+            created_at: now,
+            acked_at: None,
+        })
+    }
+
+    pub fn delete_situation(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute("DELETE FROM situations WHERE id = ?1", params![id])?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_all_situations(&self) -> Result<Vec<Situation>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, status_badge, reassurance, expires_at, created_by, created_at, acked_at
+             FROM situations ORDER BY expires_at ASC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Situation {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    status_badge: r.get(2)?,
+                    reassurance: r.get(3)?,
+                    expires_at: r.get(4)?,
+                    created_by: r.get(5)?,
+                    created_at: r.get(6)?,
+                    acked_at: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_event(&self, input: &NewEvent, now: i64) -> Result<ScheduleEvent> {
+        if input.title.trim().is_empty() {
+            bail!("event title is required");
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO events (title, starts_at, ends_at, notes, created_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                input.title.trim(),
+                input.starts_at,
+                input.ends_at,
+                input.notes.trim(),
+                input.created_by.trim(),
+                now
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(ScheduleEvent {
+            id,
+            title: input.title.trim().to_string(),
+            starts_at: input.starts_at,
+            ends_at: input.ends_at,
+            notes: input.notes.trim().to_string(),
+            created_by: input.created_by.trim().to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn delete_event(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute("DELETE FROM events WHERE id = ?1", params![id])?;
+        Ok(rows > 0)
+    }
+
+    pub fn create_message(&self, input: &NewMessage) -> Result<BoardMessage> {
+        if input.kind != "family_note" && input.kind != "email" {
+            bail!("invalid message kind: {}", input.kind);
+        }
+        if input.summary.trim().is_empty() {
+            bail!("message summary is required");
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO messages (kind, sender, subject, summary, body, received_at, approved)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                input.kind,
+                input.sender.trim(),
+                input.subject.trim(),
+                input.summary.trim(),
+                input.body.trim(),
+                input.received_at,
+                if input.approved { 1 } else { 0 },
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(BoardMessage {
+            id,
+            kind: input.kind.clone(),
+            sender: input.sender.trim().to_string(),
+            subject: input.subject.trim().to_string(),
+            summary: input.summary.trim().to_string(),
+            body: input.body.trim().to_string(),
+            received_at: input.received_at,
+            approved: input.approved,
+            acked_at: None,
+        })
+    }
+
+    pub fn set_message_approved(&self, id: i64, approved: bool) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE messages SET approved = ?1 WHERE id = ?2",
+            params![if approved { 1 } else { 0 }, id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_all_messages(&self) -> Result<Vec<BoardMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, sender, subject, summary, body, received_at, approved, acked_at
+             FROM messages ORDER BY received_at DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(BoardMessage {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    sender: r.get(2)?,
+                    subject: r.get(3)?,
+                    summary: r.get(4)?,
+                    body: r.get(5)?,
+                    received_at: r.get(6)?,
+                    approved: r.get::<_, i64>(7)? != 0,
+                    acked_at: r.get(8)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Records Dad tapping `✓ Fint, har sett det` on a situation or message.
+    pub fn ack_item(&self, kind: &str, id: i64, now: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = match kind {
+            "situation" => conn.execute(
+                "UPDATE situations SET acked_at = COALESCE(acked_at, ?1) WHERE id = ?2",
+                params![now, id],
+            )?,
+            "message" => conn.execute(
+                "UPDATE messages SET acked_at = COALESCE(acked_at, ?1) WHERE id = ?2",
+                params![now, id],
+            )?,
+            other => bail!("unknown ack kind: {other}"),
+        };
+        if rows > 0 {
+            conn.execute(
+                "UPDATE tablet_telemetry SET last_tap_at = ?1 WHERE id = 1",
+                params![now],
+            )?;
+        }
+        Ok(rows > 0)
+    }
+
+    /// Generates the sanitized snapshot shown on Dad's wall tablet:
+    /// - Strictly omits expired situations (`expires_at <= now`).
+    /// - Strictly omits unapproved messages/emails (`approved == 0`, phishing protection).
+    /// - Computes deterministic `content_hash` for two-phase `ackDataRender(hash)`.
+    pub fn board_snapshot(&self, now: i64, contacts: Vec<FamilyContact>) -> Result<BoardSnapshot> {
+        let conn = self.conn.lock().unwrap();
+
+        let mut sit_stmt = conn.prepare(
+            "SELECT id, title, status_badge, reassurance, expires_at, created_by, created_at, acked_at
+             FROM situations WHERE expires_at > ?1 ORDER BY expires_at ASC, id DESC",
+        )?;
+        let situations = sit_stmt
+            .query_map(params![now], |r| {
+                Ok(Situation {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    status_badge: r.get(2)?,
+                    reassurance: r.get(3)?,
+                    expires_at: r.get(4)?,
+                    created_by: r.get(5)?,
+                    created_at: r.get(6)?,
+                    acked_at: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        // Show events from start of today (-12h buffer) through next 14 days
+        let ev_min = now - 43_200;
+        let ev_max = now + 14 * 86_400;
+        let mut ev_stmt = conn.prepare(
+            "SELECT id, title, starts_at, ends_at, notes, created_by, created_at
+             FROM events WHERE starts_at BETWEEN ?1 AND ?2 ORDER BY starts_at ASC, id ASC",
+        )?;
+        let events = ev_stmt
+            .query_map(params![ev_min, ev_max], |r| {
+                Ok(ScheduleEvent {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    starts_at: r.get(2)?,
+                    ends_at: r.get(3)?,
+                    notes: r.get(4)?,
+                    created_by: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut msg_stmt = conn.prepare(
+            "SELECT id, kind, sender, subject, summary, body, received_at, approved, acked_at
+             FROM messages WHERE approved = 1 ORDER BY received_at DESC, id DESC LIMIT 20",
+        )?;
+        let messages = msg_stmt
+            .query_map([], |r| {
+                Ok(BoardMessage {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    sender: r.get(2)?,
+                    subject: r.get(3)?,
+                    summary: r.get(4)?,
+                    body: r.get(5)?,
+                    received_at: r.get(6)?,
+                    approved: r.get::<_, i64>(7)? != 0,
+                    acked_at: r.get(8)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut ch_stmt = conn.prepare(
+            "SELECT number, name, logo_key FROM tv_channels ORDER BY sort_order ASC, number ASC",
+        )?;
+        let tv_channels = ch_stmt
+            .query_map([], |r| {
+                Ok(TvChannel {
+                    number: r.get::<_, u16>(0)?,
+                    name: r.get(1)?,
+                    logo_key: r.get(2)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut snap = BoardSnapshot {
+            generated_at: now,
+            content_hash: String::new(),
+            night_dim_start_hour: 23,
+            night_dim_end_hour: 6,
+            night_dim_end_minute: 30,
+            situations,
+            events,
+            messages,
+            tv_channels,
+            family_contacts: contacts,
+        };
+        let payload_for_hash = serde_json::to_vec(&(&snap.situations, &snap.events, &snap.messages, &snap.tv_channels))?;
+        snap.content_hash = hex::encode(Sha256::digest(&payload_for_hash));
+        Ok(snap)
+    }
+
+    pub fn record_telemetry(
+        &self,
+        now: i64,
+        active_version: Option<&str>,
+        active_slot: Option<&str>,
+        mode: Option<&str>,
+        battery_pct: Option<i32>,
+        battery_temp_c: Option<f32>,
+        blacklisted: Option<&[String]>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let bl_json = blacklisted
+            .map(|b| serde_json::to_string(b))
+            .transpose()?;
+        conn.execute(
+            "UPDATE tablet_telemetry SET
+                last_heartbeat_at = ?1,
+                active_version = COALESCE(?2, active_version),
+                active_slot = COALESCE(?3, active_slot),
+                mode = COALESCE(?4, mode),
+                battery_pct = COALESCE(?5, battery_pct),
+                battery_temp_c = COALESCE(?6, battery_temp_c),
+                blacklisted_json = COALESCE(?7, blacklisted_json)
+             WHERE id = 1",
+            params![now, active_version, active_slot, mode, battery_pct, battery_temp_c, bl_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_tap_activity(&self, now: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE tablet_telemetry SET last_tap_at = ?1 WHERE id = 1",
+            params![now],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_screenshot(&self, now: i64, jpeg_bytes: &[u8]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE tablet_telemetry SET last_screenshot_at = ?1, last_screenshot_jpeg = ?2 WHERE id = 1",
+            params![now, jpeg_bytes],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_screenshot(&self) -> Result<Option<(i64, Vec<u8>)>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT last_screenshot_at, last_screenshot_jpeg FROM tablet_telemetry WHERE id = 1",
+                [],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(ts), Some(bytes))) => Some((ts, bytes)),
+            _ => None,
+        })
+    }
+
+    pub fn get_telemetry(&self) -> Result<TabletTelemetry> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT last_heartbeat_at, last_tap_at, active_version, active_slot, mode,
+                    battery_pct, battery_temp_c, blacklisted_json, last_screenshot_at
+             FROM tablet_telemetry WHERE id = 1",
+            [],
+            |r| {
+                let bl_str: String = r.get(7)?;
+                let blacklisted_versions: Vec<String> =
+                    serde_json::from_str(&bl_str).unwrap_or_default();
+                Ok(TabletTelemetry {
+                    last_heartbeat_at: r.get(0)?,
+                    last_tap_at: r.get(1)?,
+                    active_version: r.get(2)?,
+                    active_slot: r.get(3)?,
+                    mode: r.get(4)?,
+                    battery_pct: r.get(5)?,
+                    battery_temp_c: r.get(6)?,
+                    blacklisted_versions,
+                    last_screenshot_at: r.get(8)?,
+                })
+            },
+        )?;
+        Ok(row)
+    }
+
+    pub fn store_bundle(&self, bundle: &StoredBundle) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO bundles (manifest_seq, version, min_shell_version, manifest_json, manifest_sig_b64, zip_sha256, zip_bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                bundle.manifest_seq as i64,
+                bundle.version,
+                bundle.min_shell_version,
+                bundle.manifest_json,
+                bundle.manifest_sig_b64,
+                bundle.zip_sha256,
+                bundle.zip_bytes,
+                bundle.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn latest_bundle(&self) -> Result<Option<StoredBundle>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT manifest_seq, version, min_shell_version, manifest_json, manifest_sig_b64, zip_sha256, zip_bytes, created_at
+                 FROM bundles ORDER BY manifest_seq DESC LIMIT 1",
+                [],
+                |r| {
+                    Ok(StoredBundle {
+                        manifest_seq: r.get::<_, i64>(0)? as u64,
+                        version: r.get(1)?,
+                        min_shell_version: r.get(2)?,
+                        manifest_json: r.get(3)?,
+                        manifest_sig_b64: r.get(4)?,
+                        zip_sha256: r.get(5)?,
+                        zip_bytes: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_bundle_by_seq(&self, seq: u64) -> Result<Option<StoredBundle>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT manifest_seq, version, min_shell_version, manifest_json, manifest_sig_b64, zip_sha256, zip_bytes, created_at
+                 FROM bundles WHERE manifest_seq = ?1",
+                params![seq as i64],
+                |r| {
+                    Ok(StoredBundle {
+                        manifest_seq: r.get::<_, i64>(0)? as u64,
+                        version: r.get(1)?,
+                        min_shell_version: r.get(2)?,
+                        manifest_json: r.get(3)?,
+                        manifest_sig_b64: r.get(4)?,
+                        zip_sha256: r.get(5)?,
+                        zip_bytes: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn expires_situations_and_filters_unapproved_emails() {
+        let db = Database::open_in_memory().unwrap();
+        let now = 1_766_500_000;
+
+        let s = db
+            .create_situation(
+                &NewSituation {
+                    title: "Oslo-tur 28. des".into(),
+                    status_badge: "✓ Billett er allerede kjøpt".into(),
+                    reassurance: "Kjøpt av Søster. Alt er ordnet.".into(),
+                    expires_at: now + 3600,
+                    created_by: "Svein".into(),
+                },
+                now,
+            )
+            .unwrap();
+
+        // Unapproved phishing email must NEVER appear on board
+        let phishing = db
+            .create_message(&NewMessage {
+                kind: "email".into(),
+                sender: "fake-posten@scam.example".into(),
+                subject: "Betal toll nå!".into(),
+                summary: "Mistanke om svindel".into(),
+                body: "Klikk her".into(),
+                received_at: now,
+                approved: false,
+            })
+            .unwrap();
+
+        let note = db
+            .create_message(&NewMessage {
+                kind: "family_note".into(),
+                sender: "Svein".into(),
+                subject: "Ringer i kveld".into(),
+                summary: "Ringer deg kl. 19 — Svein".into(),
+                body: "".into(),
+                received_at: now + 10,
+                approved: true,
+            })
+            .unwrap();
+
+        let snap = db.board_snapshot(now + 100, vec![]).unwrap();
+        assert_eq!(snap.situations.len(), 1);
+        assert_eq!(snap.messages.len(), 1);
+        assert_eq!(snap.messages[0].id, note.id);
+        assert_ne!(snap.messages[0].id, phishing.id);
+
+        // Dad taps "Fint, har sett det"
+        assert!(db.ack_item("situation", s.id, now + 200).unwrap());
+        let snap2 = db.board_snapshot(now + 200, vec![]).unwrap();
+        assert_eq!(snap2.situations[0].acked_at, Some(now + 200));
+
+        // After expiry, situation automatically disappears
+        let snap_after = db.board_snapshot(now + 3601, vec![]).unwrap();
+        assert!(snap_after.situations.is_empty());
+    }
+
+    #[derive(Debug, Clone)]
+    enum DbOp {
+        AddSituation { ttl_secs: i64 },
+        AddEmail { approved: bool },
+        AckSituation(usize),
+        AdvanceClock(i64),
+    }
+
+    fn db_op_strategy() -> impl Strategy<Value = DbOp> {
+        prop_oneof![
+            (60i64..7200).prop_map(|ttl_secs| DbOp::AddSituation { ttl_secs }),
+            any::<bool>().prop_map(|approved| DbOp::AddEmail { approved }),
+            (0usize..10).prop_map(DbOp::AckSituation),
+            (1i64..4000).prop_map(DbOp::AdvanceClock),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn prop_board_never_leaks_expired_situations_or_unapproved_emails(
+            ops in prop::collection::vec(db_op_strategy(), 1..50)
+        ) {
+            let db = Database::open_in_memory().unwrap();
+            let mut now: i64 = 1_766_500_000;
+            let mut created_sits = Vec::new();
+
+            for op in ops {
+                match op {
+                    DbOp::AddSituation { ttl_secs } => {
+                        let s = db.create_situation(&NewSituation {
+                            title: "Sak".into(),
+                            status_badge: "✓ Ordnet".into(),
+                            reassurance: "Alt er ordnet".into(),
+                            expires_at: now + ttl_secs,
+                            created_by: "Svein".into(),
+                        }, now).unwrap();
+                        created_sits.push(s.id);
+                    }
+                    DbOp::AddEmail { approved } => {
+                        db.create_message(&NewMessage {
+                            kind: "email".into(),
+                            sender: "test@example.com".into(),
+                            subject: "Emne".into(),
+                            summary: "Sammendrag".into(),
+                            body: "Innhold".into(),
+                            received_at: now,
+                            approved,
+                        }).unwrap();
+                    }
+                    DbOp::AckSituation(idx) => {
+                        if !created_sits.is_empty() {
+                            let id = created_sits[idx % created_sits.len()];
+                            db.ack_item("situation", id, now).unwrap();
+                        }
+                    }
+                    DbOp::AdvanceClock(dt) => {
+                        now += dt;
+                    }
+                }
+
+                let snap = db.board_snapshot(now, vec![]).unwrap();
+                // Safety invariant 1: NO expired situation ever appears
+                for s in &snap.situations {
+                    prop_assert!(s.expires_at > now);
+                }
+                // Safety invariant 2: NO unapproved email ever appears
+                for m in &snap.messages {
+                    prop_assert!(m.approved);
+                }
+                // Safety invariant 3: content_hash is always 64-char hex SHA-256
+                prop_assert_eq!(snap.content_hash.len(), 64);
+            }
+        }
+    }
+}

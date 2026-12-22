@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="no">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Dadboard</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="night-dim" class="night-dim hidden" aria-hidden="true"></div>
+
+  <div id="app" class="app-shell">
+    <header class="ambient-strip">
+      <div class="ambient-clock-group">
+        <span id="ambient-date" class="ambient-date">Tirsdag 23. des</span>
+        <span class="ambient-dot">·</span>
+        <span id="ambient-time" class="ambient-time">13:30</span>
+      </div>
+      <div id="sync-pill" class="sync-pill">Oppdatert</div>
+    </header>
+
+    <!-- State 1: Calm Overview (Fixed 2x2 Spatial Anchor Grid) -->
+    <main id="overview-grid" class="overview-grid">
+      <section class="quadrant q-situations" data-zone="situations">
+        <div class="q-header">
+          <h2>Pågående &amp; Viktig</h2>
+          <button class="btn-expand" data-focus="situations" type="button">Åpne</button>
+        </div>
+        <div id="zone-situations" class="q-body"></div>
+      </section>
+
+      <section class="quadrant q-messages" data-zone="messages">
+        <div class="q-header">
+          <h2>Meldinger &amp; E-post</h2>
+          <button class="btn-expand" data-focus="messages" type="button">Åpne</button>
+        </div>
+        <div id="zone-messages" class="q-body"></div>
+      </section>
+
+      <section class="quadrant q-schedule" data-zone="schedule">
+        <div class="q-header">
+          <h2>I dag &amp; Uken</h2>
+          <button class="btn-expand" data-focus="schedule" type="button">Åpne</button>
+        </div>
+        <div id="zone-schedule" class="q-body"></div>
+      </section>
+
+      <section class="quadrant q-tv" data-zone="tv">
+        <div class="q-header">
+          <h2>TV</h2>
+          <span id="tv-status-pill" class="tv-pill">Klar</span>
+        </div>
+        <div id="zone-tv" class="q-body"></div>
+      </section>
+    </main>
+
+    <!-- State 2: Focus Sheet (Fixed-Order Landmark Rail + Large Return Button) -->
+    <main id="focus-shell" class="focus-shell hidden">
+      <aside class="landmark-rail" aria-label="Områder">
+        <button class="rail-tab" data-focus="situations" type="button">Pågående</button>
+        <button class="rail-tab" data-focus="schedule" type="button">I dag &amp; Uken</button>
+        <button class="rail-tab" data-focus="messages" type="button">Meldinger</button>
+        <button class="rail-tab" data-focus="tv" type="button">TV</button>
+      </aside>
+      <section class="focus-stage">
+        <div class="focus-topbar">
+          <button id="btn-back-overview" class="btn-back" type="button">← Tilbake til oversikt</button>
+          <h2 id="focus-title" class="focus-title">Pågående &amp; Viktig</h2>
+        </div>
+        <div id="focus-content" class="focus-content"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="board.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

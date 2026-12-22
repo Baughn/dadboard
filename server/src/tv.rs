@@ -1,0 +1,381 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+/// Altibox Modell A internal volume is multiplicative with the TV's own volume;
+/// always keep box volume pinned at 15/15 (`muted=false`).
+pub const ALTIBOX_PINNED_VOLUME: u8 = 15;
+pub const TV_COOLDOWN: Duration = Duration::from_millis(2500);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TvStatus {
+    LiveTv,
+    App { package: String, label: String },
+    Standby,
+    Unreachable { detail: String },
+}
+
+#[async_trait]
+pub trait AdbTransport: Send + Sync {
+    async fn shell(&self, cmd: &str) -> Result<String>;
+    async fn reboot(&self) -> Result<()>;
+}
+
+/// Real local `adb` CLI transport (used on a wired LAN Anchor or manual dev test).
+pub struct CliAdbTransport {
+    pub adb_bin: String,
+    pub target: String,
+    pub adb_home: Option<String>,
+}
+
+#[async_trait]
+impl AdbTransport for CliAdbTransport {
+    async fn shell(&self, cmd: &str) -> Result<String> {
+        let mut command = tokio::process::Command::new(&self.adb_bin);
+        if let Some(home) = &self.adb_home {
+            command.env("HOME", home);
+        }
+        command.args(["-s", &self.target, "shell", cmd]);
+        let output = command.output().await.context("spawn adb shell")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("adb shell failed ({}): {}", output.status, stderr.trim());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+
+    async fn reboot(&self) -> Result<()> {
+        let mut command = tokio::process::Command::new(&self.adb_bin);
+        if let Some(home) = &self.adb_home {
+            command.env("HOME", home);
+        }
+        command.args(["-s", &self.target, "reboot"]);
+        let output = command.output().await.context("spawn adb reboot")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("adb reboot failed: {}", stderr.trim());
+        }
+        Ok(())
+    }
+}
+
+/// Stub transport used when no TV bridge is configured yet (never touches live TV).
+pub struct DisabledAdbTransport;
+
+#[async_trait]
+impl AdbTransport for DisabledAdbTransport {
+    async fn shell(&self, _cmd: &str) -> Result<String> {
+        bail!("TV bridge not connected")
+    }
+
+    async fn reboot(&self) -> Result<()> {
+        bail!("TV bridge not connected")
+    }
+}
+
+pub struct TvController {
+    transport: Arc<dyn AdbTransport>,
+    action_lock: Mutex<Option<Instant>>,
+    cooldown: Duration,
+    escape_delay: Duration,
+}
+
+impl TvController {
+    pub fn new(transport: Arc<dyn AdbTransport>) -> Self {
+        Self {
+            transport,
+            action_lock: Mutex::new(None),
+            cooldown: TV_COOLDOWN,
+            escape_delay: Duration::from_millis(1200),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_timings(
+        transport: Arc<dyn AdbTransport>,
+        cooldown: Duration,
+        escape_delay: Duration,
+    ) -> Self {
+        Self {
+            transport,
+            action_lock: Mutex::new(None),
+            cooldown,
+            escape_delay,
+        }
+    }
+
+    /// Stateless 90s-style channel tuning:
+    /// wake if needed -> pin volume 15/15 -> `KEYCODE_TV` escape -> pause -> digits -> readback.
+    /// Enforces a cooldown lock so panic-mashing never interleaves partial digit sequences.
+    pub async fn tune_channel(&self, channel_number: u16) -> Result<TvStatus> {
+        if channel_number == 0 || channel_number > 999 {
+            bail!("invalid channel number: {channel_number}");
+        }
+        let mut last_action = self.action_lock.lock().await;
+        if let Some(prev) = *last_action {
+            if prev.elapsed() < self.cooldown {
+                bail!("tv_busy");
+            }
+        }
+        *last_action = Some(Instant::now());
+
+        // Wake & ensure multiplicative internal volume is pinned to 15/15
+        let _ = self.transport.shell("input keyevent KEYCODE_WAKEUP").await;
+        let _ = self
+            .transport
+            .shell(&format!(
+                "cmd media_session volume --stream 3 --set {ALTIBOX_PINNED_VOLUME}"
+            ))
+            .await;
+
+        // Stateless escape from any app/launcher/menu back to Altibox Live TV
+        self.transport
+            .shell("input keyevent KEYCODE_TV")
+            .await
+            .context("send KEYCODE_TV escape")?;
+
+        if !self.escape_delay.is_zero() {
+            tokio::time::sleep(self.escape_delay).await;
+        }
+
+        // Send each channel digit cleanly in sequence
+        for ch in channel_number.to_string().chars() {
+            let keycode = format!("KEYCODE_{ch}");
+            self.transport
+                .shell(&format!("input keyevent {keycode}"))
+                .await
+                .with_context(|| format!("send digit {keycode}"))?;
+        }
+
+        *last_action = Some(Instant::now());
+        Ok(self.read_status_inner().await)
+    }
+
+    pub async fn back_to_live_tv(&self) -> Result<TvStatus> {
+        let mut last_action = self.action_lock.lock().await;
+        if let Some(prev) = *last_action {
+            if prev.elapsed() < self.cooldown {
+                bail!("tv_busy");
+            }
+        }
+        *last_action = Some(Instant::now());
+
+        let _ = self.transport.shell("input keyevent KEYCODE_WAKEUP").await;
+        self.transport
+            .shell("input keyevent KEYCODE_TV")
+            .await
+            .context("send KEYCODE_TV escape")?;
+
+        *last_action = Some(Instant::now());
+        Ok(self.read_status_inner().await)
+    }
+
+    pub async fn status(&self) -> TvStatus {
+        self.read_status_inner().await
+    }
+
+    pub async fn reboot(&self) -> Result<()> {
+        self.transport.reboot().await
+    }
+
+    async fn read_status_inner(&self) -> TvStatus {
+        let power = self
+            .transport
+            .shell("dumpsys power | grep mWakefulness=")
+            .await;
+        if let Ok(p) = &power {
+            if p.contains("Asleep") || p.contains("Dozing") {
+                return TvStatus::Standby;
+            }
+        }
+        match self
+            .transport
+            .shell("dumpsys activity activities | grep ResumedActivity")
+            .await
+        {
+            Ok(out) => parse_resumed_activity(&out),
+            Err(err) => TvStatus::Unreachable {
+                detail: err.to_string(),
+            },
+        }
+    }
+}
+
+/// Parses real `dumpsys activity activities | grep ResumedActivity` output from Altibox Modell A.
+pub fn parse_resumed_activity(dumpsys_output: &str) -> TvStatus {
+    // Example real output from 192.168.10.87:
+    //   topResumedActivity=ActivityRecord{abc123 u0 no.altibox.stb/tv.threess.threeready.ui.generic.activity.MainActivity t12}
+    //   mResumedActivity: ActivityRecord{def456 u0 no.nrk.tv/.androidtv.MainActivityTv t19}
+    for line in dumpsys_output.lines() {
+        let Some(u0_idx) = line.find(" u0 ") else {
+            continue;
+        };
+        let rest = &line[u0_idx + 4..];
+        let pkg = rest
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if pkg.is_empty() {
+            continue;
+        }
+        return match pkg {
+            "no.altibox.stb" => TvStatus::LiveTv,
+            "no.nrk.tv" => TvStatus::App {
+                package: pkg.to_string(),
+                label: "NRK TV".to_string(),
+            },
+            "no.tv2.sumo" => TvStatus::App {
+                package: pkg.to_string(),
+                label: "TV 2 Play".to_string(),
+            },
+            "no.altibox.radio" => TvStatus::App {
+                package: pkg.to_string(),
+                label: "Altibox Radio".to_string(),
+            },
+            "com.google.android.youtube.tv" => TvStatus::App {
+                package: pkg.to_string(),
+                label: "YouTube".to_string(),
+            },
+            other => TvStatus::App {
+                package: other.to_string(),
+                label: other.to_string(),
+            },
+        };
+    }
+    TvStatus::Unreachable {
+        detail: "no resumed activity found".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    struct MockAdb {
+        commands: StdMutex<Vec<String>>,
+        resumed: StdMutex<String>,
+        fail: StdMutex<bool>,
+    }
+
+    impl MockAdb {
+        fn new(resumed: &str) -> Self {
+            Self {
+                commands: StdMutex::new(Vec::new()),
+                resumed: StdMutex::new(resumed.to_string()),
+                fail: StdMutex::new(false),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AdbTransport for MockAdb {
+        async fn shell(&self, cmd: &str) -> Result<String> {
+            if *self.fail.lock().unwrap() {
+                bail!("connection refused");
+            }
+            self.commands.lock().unwrap().push(cmd.to_string());
+            if cmd.contains("mWakefulness") {
+                return Ok("  mWakefulness=Awake".to_string());
+            }
+            if cmd.contains("ResumedActivity") {
+                return Ok(self.resumed.lock().unwrap().clone());
+            }
+            Ok(String::new())
+        }
+
+        async fn reboot(&self) -> Result<()> {
+            self.commands.lock().unwrap().push("REBOOT".to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parses_real_altibox_resumed_activity_lines() {
+        let live = "    topResumedActivity=ActivityRecord{7c2a1 u0 no.altibox.stb/tv.threess.threeready.ui.generic.activity.MainActivity t42}";
+        assert_eq!(parse_resumed_activity(live), TvStatus::LiveTv);
+
+        let nrk = "    mResumedActivity: ActivityRecord{9b1e2 u0 no.nrk.tv/no.nrk.tv.androidtv.MainActivityTv t51}";
+        assert_eq!(
+            parse_resumed_activity(nrk),
+            TvStatus::App {
+                package: "no.nrk.tv".to_string(),
+                label: "NRK TV".to_string()
+            }
+        );
+
+        let tv2 = "    topResumedActivity=ActivityRecord{111 u0 no.tv2.sumo/.MainActivity t9}";
+        assert_eq!(
+            parse_resumed_activity(tv2),
+            TvStatus::App {
+                package: "no.tv2.sumo".to_string(),
+                label: "TV 2 Play".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn tune_channel_runs_stateless_escape_and_pins_volume_15() {
+        let mock = Arc::new(MockAdb::new(
+            "topResumedActivity=ActivityRecord{1 u0 no.altibox.stb/.MainActivity t1}",
+        ));
+        let ctrl = TvController::with_timings(
+            mock.clone(),
+            Duration::from_millis(50),
+            Duration::from_millis(0),
+        );
+
+        let status = ctrl.tune_channel(12).await.unwrap();
+        assert_eq!(status, TvStatus::LiveTv);
+
+        let cmds = mock.commands.lock().unwrap().clone();
+        assert_eq!(cmds[0], "input keyevent KEYCODE_WAKEUP");
+        assert!(cmds[1].contains("--set 15"));
+        assert_eq!(cmds[2], "input keyevent KEYCODE_TV");
+        assert_eq!(cmds[3], "input keyevent KEYCODE_1");
+        assert_eq!(cmds[4], "input keyevent KEYCODE_2");
+    }
+
+    #[tokio::test]
+    async fn panic_mashing_is_serialized_and_debounced_without_interleaving() {
+        let mock = Arc::new(MockAdb::new(
+            "topResumedActivity=ActivityRecord{1 u0 no.altibox.stb/.MainActivity t1}",
+        ));
+        let ctrl = Arc::new(TvController::with_timings(
+            mock.clone(),
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+        ));
+
+        let mut handles = Vec::new();
+        for ch in [1u16, 2, 3, 12, 24] {
+            let c = ctrl.clone();
+            handles.push(tokio::spawn(async move { c.tune_channel(ch).await }));
+        }
+        let mut successes = 0;
+        let mut busy = 0;
+        for h in handles {
+            match h.await.unwrap() {
+                Ok(_) => successes += 1,
+                Err(e) if e.to_string().contains("tv_busy") => busy += 1,
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        assert_eq!(successes, 1, "exactly one tap should execute during cooldown");
+        assert_eq!(busy, 4, "overlapping panic taps should be cleanly rejected as busy");
+    }
+
+    #[tokio::test]
+    async fn unreachable_box_reports_graceful_status() {
+        let mock = Arc::new(MockAdb::new(""));
+        *mock.fail.lock().unwrap() = true;
+        let ctrl = TvController::with_timings(mock, Duration::from_millis(0), Duration::from_millis(0));
+        assert!(matches!(ctrl.status().await, TvStatus::Unreachable { .. }));
+    }
+}

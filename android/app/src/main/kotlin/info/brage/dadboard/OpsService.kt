@@ -1,0 +1,266 @@
+package info.brage.dadboard
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.IBinder
+import info.brage.dadboard.core.BundleVerifier
+import info.brage.dadboard.core.WatchdogStateMachine
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/**
+ * Isolated `:ops` process service (android:process=":ops").
+ * Keeps outbound OkHttp HTTPS + persistent WebSocket, signed bundle updates,
+ * and remote recovery alive even if the WebView/GPU process hangs.
+ */
+class OpsService : Service() {
+    private val io = Executors.newSingleThreadExecutor()
+    private val client = OkHttpClient.Builder()
+        .pingInterval(25, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile private var ws: WebSocket? = null
+    @Volatile private var lastVersion: String = "factory"
+    @Volatile private var lastSlot: String = "FACTORY"
+    @Volatile private var lastMode: String = "FACTORY"
+    @Volatile private var lastBlacklisted: List<String> = emptyList()
+
+    private val uiReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.getStringExtra("event")) {
+                "heartbeat", "telemetry_state" -> {
+                    lastVersion = intent.getStringExtra("version") ?: lastVersion
+                    lastSlot = intent.getStringExtra("slot") ?: lastSlot
+                    lastMode = intent.getStringExtra("mode") ?: lastMode
+                    lastBlacklisted = intent.getStringArrayListExtra("blacklisted") ?: lastBlacklisted
+                    sendHeartbeatOverWs()
+                }
+                "trial_blacklisted" -> {
+                    val obj = JSONObject()
+                        .put("type", "trial_blacklisted")
+                        .put("version", intent.getStringExtra("version") ?: "")
+                        .put("reason", intent.getStringExtra("reason") ?: "")
+                    ws?.send(obj.toString())
+                }
+                "tap_activity" -> ws?.send(JSONObject().put("type", "tap_activity").toString())
+                "screenshot_ready" -> {
+                    val obj = JSONObject()
+                        .put("type", "screenshot_result")
+                        .put("jpeg_b64", intent.getStringExtra("jpeg_b64"))
+                    ws?.send(obj.toString())
+                }
+                "screenshot_paused" -> {
+                    val obj = JSONObject()
+                        .put("type", "screenshot_result")
+                        .put("paused_for_privacy", true)
+                    ws?.send(obj.toString())
+                }
+                "ack_item" -> io.execute {
+                    val kind = intent.getStringExtra("kind") ?: return@execute
+                    val id = intent.getLongExtra("id", -1L)
+                    postEmpty("/api/tablet/ack/$kind/$id")
+                    syncBoardNow()
+                }
+                "tv_tune" -> io.execute {
+                    val ch = intent.getIntExtra("channel", 1)
+                    val body = postEmpty("/api/tablet/tv/tune/$ch")
+                    if (body != null) sendToUi("tv_status", "json", body)
+                }
+                "tv_escape" -> io.execute {
+                    val body = postEmpty("/api/tablet/tv/escape")
+                    if (body != null) sendToUi("tv_status", "json", body)
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        startForegroundNotification()
+        registerReceiver(uiReceiver, IntentFilter(MainActivity.ACTION_UI_TO_OPS), Context.RECEIVER_NOT_EXPORTED)
+        connectWs()
+        io.execute {
+            syncBoardNow()
+            checkAndStageBundle()
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        unregisterReceiver(uiReceiver)
+        ws?.close(1000, "shutdown")
+        io.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun startForegroundNotification() {
+        val channelId = "dadboard_ops"
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(channelId, "Dadboard Ops", NotificationManager.IMPORTANCE_LOW))
+        val notif = Notification.Builder(this, channelId)
+            .setContentTitle("Dadboard")
+            .setContentText("Tilkoblet familieoppdatering")
+            .setSmallIcon(android.R.drawable.ic_menu_info_details)
+            .build()
+        startForeground(1, notif)
+    }
+
+    private fun authedReq(path: String): Request.Builder =
+        Request.Builder()
+            .url(BuildConfig.SERVER_BASE_URL.trimEnd('/') + path)
+            .header("Authorization", "Bearer ${BuildConfig.TABLET_TOKEN}")
+
+    private fun connectWs() {
+        val wsUrl = BuildConfig.SERVER_BASE_URL.trimEnd('/')
+            .replaceFirst("https://", "wss://")
+            .replaceFirst("http://", "ws://") + "/api/tablet/ws"
+        val req = Request.Builder()
+            .url(wsUrl)
+            .header("Authorization", "Bearer ${BuildConfig.TABLET_TOKEN}")
+            .build()
+
+        ws = client.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                sendToUi("online_state", "online", true)
+                sendHeartbeatOverWs()
+                io.execute { syncBoardNow() }
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                try {
+                    val obj = JSONObject(text)
+                    when (obj.optString("type")) {
+                        "sync_now" -> io.execute { syncBoardNow() }
+                        "bundle_available" -> io.execute { checkAndStageBundle() }
+                        "force_factory" -> sendToUi("force_factory")
+                        "rollback_to" -> sendToUi("rollback_known_good")
+                        "request_screenshot" -> sendToUi("request_screenshot")
+                    }
+                } catch (_: Throwable) {}
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                sendToUi("online_state", "online", false)
+                io.execute {
+                    Thread.sleep(5000)
+                    connectWs()
+                }
+            }
+        })
+    }
+
+    private fun sendHeartbeatOverWs() {
+        val bm = getSystemService(BatteryManager::class.java)
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val obj = JSONObject()
+            .put("type", "heartbeat")
+            .put("active_version", lastVersion)
+            .put("active_slot", lastSlot)
+            .put("mode", lastMode)
+            .put("battery_pct", pct)
+            .put("blacklisted_versions", JSONArray(lastBlacklisted))
+        ws?.send(obj.toString())
+    }
+
+    private fun syncBoardNow() {
+        try {
+            client.newCall(authedReq("/api/tablet/board").get().build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    sendToUi("online_state", "online", false)
+                    return
+                }
+                val raw = resp.body?.string() ?: return
+                val hash = JSONObject(raw).optString("content_hash", "")
+                sendToUi("online_state", "online", true)
+                val intent = Intent(MainActivity.ACTION_OPS_TO_UI).apply {
+                    setPackage(packageName)
+                    putExtra("cmd", "board_json")
+                    putExtra("json", raw)
+                    putExtra("hash", hash)
+                }
+                sendBroadcast(intent)
+            }
+        } catch (_: Throwable) {
+            sendToUi("online_state", "online", false)
+        }
+    }
+
+    private fun checkAndStageBundle() {
+        if (BuildConfig.BUNDLE_PUBKEY_SPKI_B64.isBlank()) return
+        try {
+            val wd = WatchdogStateMachine(File(filesDir, "state.json"))
+            val manifestResp = client.newCall(authedReq("/api/tablet/manifest").get().build()).execute().use { resp ->
+                if (!resp.isSuccessful) return
+                JSONObject(resp.body?.string() ?: return)
+            }
+            val version = manifestResp.getString("version")
+            val seq = manifestResp.getLong("manifest_seq")
+            if (!wd.canAcceptBundle(version, seq)) return
+
+            val zipUrl = manifestResp.getString("zip_url")
+            val zipBytes = client.newCall(authedReq(zipUrl).get().build()).execute().use { resp ->
+                if (!resp.isSuccessful) return
+                resp.body?.bytes() ?: return
+            }
+
+            val pubKey = BundleVerifier.loadSpkiPublicKey(BuildConfig.BUNDLE_PUBKEY_SPKI_B64)
+            val verified = BundleVerifier.verify(
+                manifestJson = manifestResp.getString("manifest_json"),
+                manifestSigBase64 = manifestResp.getString("manifest_sig_b64"),
+                zipBytes = zipBytes,
+                publicKey = pubKey,
+                currentSeq = wd.highestSeenSeq,
+                shellVersion = BuildConfig.SHELL_VERSION
+            )
+            val targetSlot = wd.nextInactiveSlot()
+            val slotDir = File(filesDir, if (targetSlot.name == "SLOT_A") "slot_a" else "slot_b")
+            BundleVerifier.installAtomically(verified, slotDir)
+
+            val intent = Intent(MainActivity.ACTION_OPS_TO_UI).apply {
+                setPackage(packageName)
+                putExtra("cmd", "start_trial")
+                putExtra("slot", targetSlot.name)
+                putExtra("version", verified.manifest.version)
+                putExtra("seq", verified.manifest.manifestSeq)
+            }
+            sendBroadcast(intent)
+        } catch (_: Throwable) {}
+    }
+
+    private fun postEmpty(path: String): String? = try {
+        client.newCall(authedReq(path).post(ByteArray(0).toRequestBody(null)).build()).execute().use { resp ->
+            if (resp.isSuccessful) resp.body?.string() else null
+        }
+    } catch (_: Throwable) { null }
+
+    private fun sendToUi(cmd: String, key: String? = null, value: Any? = null) {
+        val intent = Intent(MainActivity.ACTION_OPS_TO_UI).apply {
+            setPackage(packageName)
+            putExtra("cmd", cmd)
+            when (value) {
+                is Boolean -> if (key != null) putExtra(key, value)
+                is String -> if (key != null) putExtra(key, value)
+            }
+        }
+        sendBroadcast(intent)
+    }
+}

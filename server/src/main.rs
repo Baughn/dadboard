@@ -1,0 +1,158 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use tokio::sync::{Mutex, broadcast};
+use tracing_subscriber::EnvFilter;
+
+use dadboard_server::alerts::{AlertEngine, AlertSink, DiscordWebhookSink};
+use dadboard_server::bundle::{
+    generate_signing_key, pack_directory, signing_key_from_pem, signing_key_to_pem,
+    verifying_key_to_spki_b64,
+};
+use dadboard_server::db::{Database, FamilyContact, StoredBundle};
+use dadboard_server::http::{AppState, ServerToTabletMsg, build_router};
+use dadboard_server::tv::{AdbTransport, CliAdbTransport, DisabledAdbTransport, TvController};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env().add_directive("dadboard_server=info".parse()?))
+        .init();
+
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("gen-key") => cmd_gen_key(&args[2..]),
+        Some("pack-bundle") => cmd_pack_bundle(&args[2..]),
+        Some("serve") | None => cmd_serve().await,
+        Some(other) => bail!(
+            "unknown subcommand {other:?}; expected: serve | gen-key <out.pem> | pack-bundle <web_dir> <key.pem> <db.sqlite> <version> <seq> [min_shell_version]"
+        ),
+    }
+}
+
+fn cmd_gen_key(args: &[String]) -> Result<()> {
+    let out_path = args.first().context("usage: gen-key <out_private.pem>")?;
+    let sk = generate_signing_key();
+    let pem = signing_key_to_pem(&sk)?;
+    let spki_b64 = verifying_key_to_spki_b64(sk.verifying_key())?;
+    std::fs::write(out_path, pem).with_context(|| format!("write {out_path}"))?;
+    println!("Private key written to {out_path}");
+    println!("Android SPKI public key (base64): {spki_b64}");
+    Ok(())
+}
+
+fn cmd_pack_bundle(args: &[String]) -> Result<()> {
+    if args.len() < 5 {
+        bail!("usage: pack-bundle <web_dir> <key.pem> <db.sqlite> <version> <seq> [min_shell_version]");
+    }
+    let web_dir = PathBuf::from(&args[0]);
+    let key_path = PathBuf::from(&args[1]);
+    let db_path = PathBuf::from(&args[2]);
+    let version = args[3].clone();
+    let seq: u64 = args[4].parse().context("parse manifest_seq")?;
+    let min_shell: u32 = args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(1);
+
+    let pem = std::fs::read_to_string(&key_path)?;
+    let sk = signing_key_from_pem(&pem)?;
+    let now = Utc::now().timestamp();
+    let signed = pack_directory(&web_dir, &version, seq, min_shell, now, &sk)?;
+
+    let db = Database::open(&db_path)?;
+    db.store_bundle(&StoredBundle {
+        manifest_seq: seq,
+        version: version.clone(),
+        min_shell_version: min_shell,
+        manifest_json: signed.manifest_json,
+        manifest_sig_b64: signed.manifest_sig_b64,
+        zip_sha256: signed.zip_sha256.clone(),
+        zip_bytes: signed.zip_bytes,
+        created_at: now,
+    })?;
+    println!(
+        "Stored signed bundle {version} (seq={seq}, zip_sha256={}) in {}",
+        signed.zip_sha256,
+        db_path.display()
+    );
+    Ok(())
+}
+
+async fn cmd_serve() -> Result<()> {
+    let bind: SocketAddr = std::env::var("DADBOARD_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8787".to_string())
+        .parse()
+        .context("parse DADBOARD_BIND")?;
+    let db_path = PathBuf::from(
+        std::env::var("DADBOARD_DB").unwrap_or_else(|_| "./dadboard.sqlite".to_string()),
+    );
+    let tablet_token = std::env::var("DADBOARD_TABLET_TOKEN")
+        .unwrap_or_else(|_| "dev-tablet-token".to_string());
+    let discord_webhook = std::env::var("DADBOARD_DISCORD_WEBHOOK_URL").ok();
+
+    let db = Arc::new(Database::open(&db_path)?);
+    let transport: Arc<dyn AdbTransport> = match std::env::var("DADBOARD_ADB_TARGET") {
+        Ok(target) if !target.trim().is_empty() => Arc::new(CliAdbTransport {
+            adb_bin: std::env::var("DADBOARD_ADB_BIN").unwrap_or_else(|_| "adb".to_string()),
+            target,
+            adb_home: std::env::var("DADBOARD_ADB_HOME").ok(),
+        }),
+        _ => Arc::new(DisabledAdbTransport),
+    };
+    let tv = Arc::new(TvController::new(transport));
+    let alerts = Arc::new(Mutex::new(AlertEngine::new()));
+    let alert_sink: Arc<dyn AlertSink> = Arc::new(DiscordWebhookSink::new(discord_webhook));
+    let (ws_tx, _) = broadcast::channel::<ServerToTabletMsg>(64);
+
+    let family_contacts = parse_contacts(
+        &std::env::var("DADBOARD_FAMILY_CONTACTS").unwrap_or_default(),
+    );
+
+    let state = Arc::new(AppState {
+        db,
+        tv,
+        alerts: alerts.clone(),
+        alert_sink: alert_sink.clone(),
+        tablet_token,
+        family_contacts,
+        ws_tx,
+    });
+
+    // Background dead-man heartbeat watchdog (ticks every 15s)
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            interval.tick().await;
+            let now = Utc::now().timestamp();
+            let ev = {
+                let mut eng = alerts.lock().await;
+                eng.tick(now)
+            };
+            if let Some(alert) = ev {
+                if let Err(err) = alert_sink.send(&alert).await {
+                    tracing::error!(error = %err, "Failed sending Discord webhook alert");
+                }
+            }
+        }
+    });
+
+    let app = build_router(state);
+    tracing::info!(%bind, db = %db_path.display(), "Dadboard server listening");
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn parse_contacts(raw: &str) -> Vec<FamilyContact> {
+    raw.split(';')
+        .filter_map(|entry| {
+            let (name, phone) = entry.split_once('=')?;
+            Some(FamilyContact {
+                name: name.trim().to_string(),
+                phone: phone.trim().to_string(),
+            })
+        })
+        .collect()
+}

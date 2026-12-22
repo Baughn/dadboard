@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="no">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dadboard — Familieadministrasjon</title>
+  <style>
+    :root { --bg: #faf8f4; --card: #ffffff; --ink: #1a1a1a; --muted: #5b5852; --line: #e2ddd2; --ok: #1f6f43; --warn: #9c4a1a; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); padding: 20px; max-width: 1120px; margin-inline: auto; }
+    h1 { margin: 0 0 12px; font-size: 1.6rem; }
+    h2 { margin: 0 0 10px; font-size: 1.15rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+    .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 0.85rem; background: #efeae0; margin-right: 6px; }
+    .pill.ok { background: #dff2e6; color: var(--ok); }
+    .pill.warn { background: #fbe9de; color: var(--warn); }
+    label { display: block; font-size: 0.9rem; margin-top: 8px; color: var(--muted); }
+    input, textarea, select { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font: inherit; margin-top: 4px; }
+    button { margin-top: 10px; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: #1a1a1a; color: #fff; cursor: pointer; font: inherit; }
+    button.secondary { background: #efeae0; color: #1a1a1a; }
+    button.danger { background: #9c2b2b; color: #fff; border-color: #9c2b2b; }
+    .item { border-top: 1px solid var(--line); padding: 10px 0; }
+    .item:first-child { border-top: 0; padding-top: 0; }
+    .meta { font-size: 0.85rem; color: var(--muted); }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    img.mirror { width: 100%; border-radius: 8px; border: 1px solid var(--line); background: #eee; min-height: 160px; object-fit: contain; }
+  </style>
+</head>
+<body>
+  <h1>Dadboard — Familieadministrasjon</h1>
+  <div id="status-bar" style="margin-bottom: 16px;">Laster…</div>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Hva pappa ser nå (PixelCopy)</h2>
+      <img id="mirror" class="mirror" src="/api/family/screenshot" alt="Ingen skjermbilde ennå" onerror="this.alt='Ingen skjermbilde tilgjengelig ennå'" />
+      <div class="row">
+        <button class="secondary" onclick="sendCmd({type:'request_screenshot'})">Oppdater skjermbilde</button>
+        <button class="secondary" onclick="sendCmd({type:'sync_now'})">Synk tavle nå</button>
+        <button class="danger" onclick="if(confirm('Sett tavlen i trygg factory-modus?')) sendCmd({type:'force_factory'})">Force Factory</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>TV-redning (Altibox)</h2>
+      <div id="tv-status" class="meta" style="margin-bottom: 8px;">Sjekker TV…</div>
+      <div class="row">
+        <button onclick="tvTune(1)">NRK1</button>
+        <button onclick="tvTune(2)">NRK2</button>
+        <button onclick="tvTune(3)">TV 2</button>
+        <button class="secondary" onclick="tvEscape()">Tilbake til vanlig TV</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Pågående saker (med utløpsdato)</h2>
+      <div id="situations-list"></div>
+      <form onsubmit="addSituation(event)">
+        <label>Tittel<input name="title" placeholder="Oslo-tur 28. des" required /></label>
+        <label>Statusmerke<input name="status_badge" placeholder="✓ Billett er allerede kjøpt" required /></label>
+        <label>Beroligende tekst<input name="reassurance" placeholder="Kjøpt av Søster. Alt er ordnet." required /></label>
+        <label>Utløper (dato/tid)<input name="expires" type="datetime-local" required /></label>
+        <button type="submit">Legg til sak</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Hilsen fra familien &amp; e-postkø</h2>
+      <div id="messages-list"></div>
+      <form onsubmit="addNote(event)">
+        <label>Avsender<input name="sender" placeholder="Svein" required /></label>
+        <label>Kort melding til tavlen<textarea name="summary" rows="2" placeholder="Ringer deg kl. 19 — Svein" required></textarea></label>
+        <button type="submit">Send til tavlen</button>
+      </form>
+    </section>
+  </div>
+
+  <script>
+    function fmtTime(epoch) {
+      if (!epoch) return "—";
+      return new Date(epoch * 1000).toLocaleString("nb-NO");
+    }
+
+    async function load() {
+      const res = await fetch("/api/family/overview");
+      const data = await res.json();
+      const t = data.telemetry;
+      document.getElementById("status-bar").innerHTML = `
+        <span class="pill">Versjon: ${t.active_version || "—"} (${t.mode || "—"})</span>
+        <span class="pill">Sist kontakt: ${fmtTime(t.last_heartbeat_at)}</span>
+        <span class="pill">Sist brukt av pappa: ${fmtTime(t.last_tap_at)}</span>
+        <span class="pill">Batteri: ${t.battery_pct ?? "—"}%</span>
+      `;
+      document.getElementById("tv-status").textContent = "TV-status: " + JSON.stringify(data.tv_status);
+
+      document.getElementById("situations-list").innerHTML = data.all_situations.map(s => `
+        <div class="item">
+          <strong>${escapeHtml(s.title)}</strong> — <span class="pill ok">${escapeHtml(s.status_badge)}</span>
+          <div>${escapeHtml(s.reassurance)}</div>
+          <div class="meta">Utløper: ${fmtTime(s.expires_at)} · ${s.acked_at ? "✓ Pappa har sett (" + fmtTime(s.acked_at) + ")" : "Ikke kvittert ennå"}</div>
+          <button class="secondary" onclick="delSituation(${s.id})">Slett</button>
+        </div>
+      `).join("") || '<div class="meta">Ingen saker</div>';
+
+      document.getElementById("messages-list").innerHTML = data.all_messages.map(m => `
+        <div class="item">
+          <strong>${escapeHtml(m.sender)}</strong> (${m.kind}) ${m.approved ? '<span class="pill ok">Vises</span>' : '<span class="pill warn">Til godkjenning</span>'}
+          <div>${escapeHtml(m.summary)}</div>
+          <div class="meta">${fmtTime(m.received_at)} ${m.acked_at ? "· ✓ Sett" : ""}</div>
+          <button class="secondary" onclick="toggleApprove(${m.id}, ${!m.approved})">${m.approved ? "Skjul" : "Godkjenn til tavlen"}</button>
+        </div>
+      `).join("") || '<div class="meta">Ingen meldinger</div>';
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function addSituation(ev) {
+      ev.preventDefault();
+      const f = ev.target;
+      const expires_at = Math.floor(new Date(f.expires.value).getTime() / 1000);
+      await fetch("/api/family/situations", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          title: f.title.value,
+          status_badge: f.status_badge.value,
+          reassurance: f.reassurance.value,
+          expires_at
+        })
+      });
+      f.reset();
+      load();
+    }
+
+    async function delSituation(id) {
+      await fetch("/api/family/situations/" + id, { method: "DELETE" });
+      load();
+    }
+
+    async function addNote(ev) {
+      ev.preventDefault();
+      const f = ev.target;
+      await fetch("/api/family/messages", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          kind: "family_note",
+          sender: f.sender.value,
+          subject: "Fra " + f.sender.value,
+          summary: f.summary.value,
+          body: f.summary.value,
+          received_at: Math.floor(Date.now() / 1000),
+          approved: true
+        })
+      });
+      f.reset();
+      load();
+    }
+
+    async function toggleApprove(id, approved) {
+      await fetch("/api/family/messages/" + id + "/approve", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ approved })
+      });
+      load();
+    }
+
+    async function sendCmd(cmd) {
+      await fetch("/api/family/tablet/command", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(cmd)
+      });
+      if (cmd.type === "request_screenshot") {
+        setTimeout(() => {
+          document.getElementById("mirror").src = "/api/family/screenshot?t=" + Date.now();
+        }, 1500);
+      }
+    }
+
+    async function tvTune(ch) {
+      await fetch("/api/family/tv/tune/" + ch, { method: "POST" });
+      load();
+    }
+    async function tvEscape() {
+      await fetch("/api/family/tv/escape", { method: "POST" });
+      load();
+    }
+
+    load();
+    setInterval(load, 15000);
+  </script>
+</body>
+</html>
