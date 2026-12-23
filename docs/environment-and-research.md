@@ -20,6 +20,7 @@ All facts below were empirically verified on 2026-12-22 in father's apartment in
 | `192.168.10.78` | `22:f4:56:aa:33:f5` | Randomized (`iphone.lan` / `SPhone-2.local`) | iPhone |
 | `192.168.10.87` | `5c:22:da:9e:b0:bf` | Technicolor / Vantiva (`Android.local` / `TV i stuen`) | **Altibox Modell A Android TV box** (wired Ethernet) |
 | `192.168.10.99` | `a2:87:86:bd:f8:79` | Randomized (`kaho.local`) | Svein's MacBook |
+| `192.168.10.132` | `30:48:7d:f4:be:f1` | Tuya / Anslut | **Anslut Wi-Fi smart plug** (Tuya v3.4, TCP `6668` open, `productKey: keyjup78v54myhan`, planned for Altibox `.87` power brick only — set power-on relay state to `ON`!) |
 | `192.168.10.141` | `ae:b9:45:6b:f4:cd` | Randomized | Mobile/laptop client |
 | `192.168.10.172` | `00:05:19:22:69:ca` | Siemens Building Technologies (`pos3.lan`) | **Siemens Climatix POS3 HVAC / ventilation controller** (e.g. Flexit Nordic; local TCP ports refused, cloud-managed — future nice-to-have) |
 | `192.168.10.173` | `5e:38:b4:ea:3f:5d` | Randomized (`mac.lan`) | Another Mac |
@@ -59,7 +60,7 @@ No standalone smart TV (LG/Samsung/Sony), AirPlay/Sonos, HomeKit, or Matter/Hue 
    - Via `getevent -lt /dev/input/event6` (`altibox remote`), pressing the physical **TV** button emits Linux `KEY_INFO` (`MSC_SCAN 000c01bd`, `scanCode=358`).
    - `/vendor/usr/keylayout/altibox_remote.kl` translates `scanCode=358` → Android `KEYCODE_TV`, which `PhoneWindowManager` dispatches as `android.intent.action.GLOBAL_BUTTON` to `no.altibox.stb/tv.threess.threeready.ui.generic.receiver.GlobalKeyReceiver`.
    - `adb shell input keyevent KEYCODE_TV` triggers that exact `GLOBAL_BUTTON` broadcast.
-   - **Proven end-to-end stateless escape:** From inside `no.nrk.tv`, running `input keyevent KEYCODE_TV && sleep 2 && input keyevent KEYCODE_1` exited NRK TV and tuned straight to Live TV Channel 1 (NRK1).
+   - **Proven end-to-end stateless escape:** Verified both from `no.nrk.tv` (2026-12-22) and from `com.google.android.youtube.tv` (2026-12-23): `cmd media_session volume --stream 3 --set 15 && input keyevent KEYCODE_TV && sleep 2 && input keyevent KEYCODE_1` exited cleanly to `no.altibox.stb` Live TV Channel 1 (NRK1) with volume pinned at `15/15`.
 2. **GlobalKeyManager Table (from `dumpsys window policy`):**
    - `no.altibox.stb/.../GlobalKeyReceiver`: `KEYCODE_TV`, `KEYCODE_SETTINGS`, `KEYCODE_BUTTON_6`, `KEYCODE_BUTTON_7`, `KEYCODE_BUTTON_8`.
    - `com.technicolor.globalkey/.Receiver`: `KEYCODE_STB_POWER`, `KEYCODE_BUTTON_3`, `KEYCODE_PAIRING`.
