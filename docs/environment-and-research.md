@@ -51,7 +51,7 @@ No standalone smart TV (LG/Samsung/Sony), AirPlay/Sonos, HomeKit, or Matter/Hue 
 | Direct app launch (`no.nrk.tv`, `no.tv2.sumo`) | Works (`monkey` / `am start`) | Untested / limited |
 | Remote clean reboot (`adb reboot`) | Works | No |
 | **Persists across full reboot?** | **Verified YES** (port `5555` back up in 54s, auto-auth with zero prompt) | Verified YES (mTLS cert) |
-| **Survives overnight standby?** | **Pending check (2026-12-23 morning)** | **Pending check (2026-12-23 morning)** |
+| **Survives overnight standby?** | **Verified YES (2026-12-23)** (dedicated Dadboard key auto-auth'd with zero prompt after overnight standby + full day of use) | Verified YES (mTLS cert) |
 
 ### Key Empirical Findings on Altibox Behavior
 
@@ -72,7 +72,7 @@ No standalone smart TV (LG/Samsung/Sony), AirPlay/Sonos, HomeKit, or Matter/Hue 
      - `hdmi_control_enabled=1`
      - `hdmi_control_auto_wakeup_enabled=1`
      - `hdmi_control_auto_device_off_enabled=1`
-   - Verify behavior tomorrow morning (power-off sync, wake sync, volume behavior).
+   - **Verified working on 2026-12-23:** CEC power sync works cleanly in normal use; `hdmi_control_enabled=1` persisted across overnight standby. Also observed `STREAM_MUSIC` at `7/15` on 2026-12-23 evening — validating that `TvController` pins box volume to `15/15` on tune.
 5. **Credentials (GITIGNORED in `.local/altibox/` — MUST back up to Dublin):**
    - Dedicated Dadboard ADB RSA keypair: `.local/altibox/adb-home/.android/adbkey{,.pub}`
    - Paired `androidtvremote2` mTLS cert/key: `.local/altibox/dadboard-tv-{cert,key}.pem`
