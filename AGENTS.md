@@ -63,7 +63,7 @@ Do **not** violate these without explicit discussion with the user:
    - Leaves Android's single OS `VpnService` slot **free** for official **Tailscale Android APK** (`tag:dadboard`, key-expiry disabled, `Block without VPN = OFF`) as an independent out-of-band recovery path.
 5. **Altibox TV (`192.168.10.87`) control uses ADB (`5555`) primary + `androidtvremote2` (`6466`) secondary:**
    - `adb shell input keyevent KEYCODE_TV` is the empirically proven stateless escape from any app/menu back to Live TV (`no.altibox.stb`); `androidtvremote2` swallows `KEYCODE_TV`.
-   - Keep Altibox internal volume pinned at `15/15` (it is multiplicative with the TV's own volume).
+   - Keep Altibox `STREAM_MUSIC` default volume at **`6/15`** (it controls connected Bluetooth headphones, while the physical remote's volume buttons control the TV directly).
    - Always back up both the dedicated ADB keypair and the `6467` PEM cert to Dublin.
 6. **Elder UX & Safety:**
    - Fixed-Anchor 2-State Board (warm paper `#FAF8F4` / `#1A1A1A`, fixed 2×2 grid, ≥64–80dp targets, 90s idle return, dim-to-2% at night, zero front-camera motion wake) — **no** 3-size hyperbolic reflow.

@@ -60,20 +60,20 @@ No standalone smart TV (LG/Samsung/Sony), AirPlay/Sonos, HomeKit, or Matter/Hue 
    - Via `getevent -lt /dev/input/event6` (`altibox remote`), pressing the physical **TV** button emits Linux `KEY_INFO` (`MSC_SCAN 000c01bd`, `scanCode=358`).
    - `/vendor/usr/keylayout/altibox_remote.kl` translates `scanCode=358` → Android `KEYCODE_TV`, which `PhoneWindowManager` dispatches as `android.intent.action.GLOBAL_BUTTON` to `no.altibox.stb/tv.threess.threeready.ui.generic.receiver.GlobalKeyReceiver`.
    - `adb shell input keyevent KEYCODE_TV` triggers that exact `GLOBAL_BUTTON` broadcast.
-   - **Proven end-to-end stateless escape:** Verified both from `no.nrk.tv` (2026-12-22) and from `com.google.android.youtube.tv` (2026-12-23): `cmd media_session volume --stream 3 --set 15 && input keyevent KEYCODE_TV && sleep 2 && input keyevent KEYCODE_1` exited cleanly to `no.altibox.stb` Live TV Channel 1 (NRK1) with volume pinned at `15/15`.
+   - **Proven end-to-end stateless escape:** Verified both from `no.nrk.tv` (2026-12-22) and from `com.google.android.youtube.tv` (2026-12-23): `input keyevent KEYCODE_TV && sleep 2 && input keyevent KEYCODE_1` exited cleanly to `no.altibox.stb` Live TV Channel 1 (NRK1). Default `STREAM_MUSIC` volume set to `6/15`.
 2. **GlobalKeyManager Table (from `dumpsys window policy`):**
    - `no.altibox.stb/.../GlobalKeyReceiver`: `KEYCODE_TV`, `KEYCODE_SETTINGS`, `KEYCODE_BUTTON_6`, `KEYCODE_BUTTON_7`, `KEYCODE_BUTTON_8`.
    - `com.technicolor.globalkey/.Receiver`: `KEYCODE_STB_POWER`, `KEYCODE_BUTTON_3`, `KEYCODE_PAIRING`.
-3. **Multiplicative Volume Trap:**
-   - Altibox Android TV internal volume (`0..15`) is **audible and multiplicative** with the TV's own volume (controlled via IR by the physical remote).
-   - **Rule:** Keep Altibox box volume pinned at **`15/15`** (`muted=false`) so Dad's physical TV remote never seems mysteriously quiet.
+3. **Bluetooth / Internal Volume Behavior (Updated 2026-12-23):**
+   - Altibox Android TV `STREAM_MUSIC` volume (`0..15`) controls **connected Bluetooth audio devices** (such as BT headphones), and the physical remote's volume buttons control the TV directly (no effect on BT headphones).
+   - **Rule:** Keep Altibox `STREAM_MUSIC` default volume at **`6/15`** (never blast to `15/15`).
 4. **HDMI-CEC:**
    - Was disabled by default (`hdmi_control_enabled=0`), which contributed to Dad turning off the TV without the Altibox box (or vice versa).
    - Enabled on 2026-12-22 23:46 via ADB:
      - `hdmi_control_enabled=1`
      - `hdmi_control_auto_wakeup_enabled=1`
      - `hdmi_control_auto_device_off_enabled=1`
-   - **Verified working on 2026-12-23:** CEC power sync works cleanly in normal use; `hdmi_control_enabled=1` persisted across overnight standby. Also observed `STREAM_MUSIC` at `7/15` on 2026-12-23 evening — validating that `TvController` pins box volume to `15/15` on tune.
+   - **Verified working on 2026-12-23:** CEC power sync works cleanly in normal use; `hdmi_control_enabled=1` persisted across overnight standby. Observed `STREAM_MUSIC` controls connected Bluetooth headphones (`6/15` is the comfortable default).
 5. **Credentials (GITIGNORED in `.local/altibox/` — MUST back up to Dublin):**
    - Dedicated Dadboard ADB RSA keypair: `.local/altibox/adb-home/.android/adbkey{,.pub}`
    - Paired `androidtvremote2` mTLS cert/key: `.local/altibox/dadboard-tv-{cert,key}.pem`

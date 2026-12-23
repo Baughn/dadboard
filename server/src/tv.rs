@@ -6,9 +6,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-/// Altibox Modell A internal volume is multiplicative with the TV's own volume;
-/// always keep box volume pinned at 15/15 (`muted=false`).
-pub const ALTIBOX_PINNED_VOLUME: u8 = 15;
+/// Altibox Modell A `STREAM_MUSIC` volume controls connected Bluetooth audio devices
+/// (and does not respond to the physical TV remote's IR volume buttons).
+/// Keep a comfortable default of 6/15 rather than blasting connected BT headphones.
+pub const ALTIBOX_DEFAULT_VOLUME: u8 = 6;
 pub const TV_COOLDOWN: Duration = Duration::from_millis(2500);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,12 +125,12 @@ impl TvController {
         }
         *last_action = Some(Instant::now());
 
-        // Wake & ensure multiplicative internal volume is pinned to 15/15
+        // Wake & keep Altibox STREAM_MUSIC volume at safe default (6/15 for BT audio)
         let _ = self.transport.shell("input keyevent KEYCODE_WAKEUP").await;
         let _ = self
             .transport
             .shell(&format!(
-                "cmd media_session volume --stream 3 --set {ALTIBOX_PINNED_VOLUME}"
+                "cmd media_session volume --stream 3 --set {ALTIBOX_DEFAULT_VOLUME}"
             ))
             .await;
 
@@ -321,7 +322,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tune_channel_runs_stateless_escape_and_pins_volume_15() {
+    async fn tune_channel_runs_stateless_escape_and_sets_default_volume_6() {
         let mock = Arc::new(MockAdb::new(
             "topResumedActivity=ActivityRecord{1 u0 no.altibox.stb/.MainActivity t1}",
         ));
@@ -336,7 +337,7 @@ mod tests {
 
         let cmds = mock.commands.lock().unwrap().clone();
         assert_eq!(cmds[0], "input keyevent KEYCODE_WAKEUP");
-        assert!(cmds[1].contains("--set 15"));
+        assert!(cmds[1].contains("--set 6"));
         assert_eq!(cmds[2], "input keyevent KEYCODE_TV");
         assert_eq!(cmds[3], "input keyevent KEYCODE_1");
         assert_eq!(cmds[4], "input keyevent KEYCODE_2");

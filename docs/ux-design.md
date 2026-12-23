@@ -73,7 +73,7 @@ Older users don't merely forget *that* an event exists—they forget **whether a
   - 4–6 huge (≥80dp) tiles for his actual favorite channels (**NRK1, NRK2, TV 2, …**) with crisp logos + names.
   - One always-visible friendly escape button: **`Tilbake til vanlig TV`** (never technical jargon like "Restart app").
   - Clear live status pill read back from ADB (`no.altibox.stb` vs. `no.nrk.tv` / `no.tv2.sumo` / standby).
-  - **Volume:** Left to his physical armchair TV remote (Altibox internal volume stays pinned at `15/15` because the two sliders are multiplicative).
+  - **Volume:** Left to his physical armchair TV remote (Altibox `STREAM_MUSIC` stays at default **`6/15`** since it controls connected Bluetooth headphones).
   - **Physical remote hygiene:** Once HDMI-CEC is verified, tape/cover the unused `SOURCE/INPUT` button on his physical TV remote so he can't accidentally switch the TV to an empty HDMI port ("No Signal").
 - **Stateless Macro Execution (Proven Live via ADB `5555`):**
   - Tapping **NRK1** runs: wake if needed → `input keyevent KEYCODE_TV` (fires `GLOBAL_BUTTON` to `no.altibox.stb`, escaping NRK/YouTube/Settings/launcher) → pause → `KEYCODE_1`.
