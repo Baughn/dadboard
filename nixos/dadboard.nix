@@ -71,6 +71,8 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    environment.systemPackages = [ cfg.package ];
+
     users.users.dadboard = {
       isSystemUser = true;
       group = "dadboard";
