@@ -1,5 +1,10 @@
 (function () {
-  var BUNDLE_VERSION = "v1";
+  var BUNDLE_VERSION = (typeof window !== "undefined" &&
+    window.location &&
+    typeof window.location.hostname === "string" &&
+    window.location.hostname.indexOf(".appassets.dadboard.internal") !== -1)
+      ? window.location.hostname.split(".")[0]
+      : "v1";
   var DEBOUNCE_MS = 400;
   var IDLE_OVERVIEW_MS = 90000;
   var IDLE_TV_MS = 60000;

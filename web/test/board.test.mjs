@@ -123,6 +123,7 @@ test("two-phase JSON commit and per-quadrant error boundary in simulated DOM", (
     Object,
     Error,
     JSON,
+    location: { hostname: "v9.appassets.dadboard.internal" },
     setTimeout: () => 1,
     clearTimeout: () => {},
     setInterval: () => 1,
@@ -144,7 +145,7 @@ test("two-phase JSON commit and per-quadrant error boundary in simulated DOM", (
   vm.runInNewContext(fs.readFileSync(path.join(rootDir, "app", "board.js"), "utf8"), ctx);
   vm.runInNewContext(fs.readFileSync(path.join(rootDir, "app", "app.js"), "utf8"), ctx);
 
-  assert.equal(readyVersion, "v1");
+  assert.equal(readyVersion, "v9");
 
   // 1. Valid snapshot -> ackDataRender MUST fire
   const valid = {

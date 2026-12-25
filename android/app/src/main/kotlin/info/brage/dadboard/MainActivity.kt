@@ -19,6 +19,8 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
@@ -107,6 +109,7 @@ class MainActivity : Activity() {
 
         rootLayout = FrameLayout(this)
         setContentView(rootLayout)
+        hideSystemBars()
         addCornerHoldHotspot()
 
         registerReceiver(opsReceiver, IntentFilter(ACTION_OPS_TO_UI), Context.RECEIVER_NOT_EXPORTED)
@@ -114,6 +117,19 @@ class MainActivity : Activity() {
 
         loadActiveSlot()
         handler.postDelayed(tickRunnable, 1000L)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    private fun hideSystemBars() {
+        window.setDecorFitsSystemWindows(false)
+        window.insetsController?.let { ic ->
+            ic.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            ic.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
     }
 
     override fun onDestroy() {
