@@ -42,6 +42,12 @@ impl AdbTransport for CliAdbTransport {
             let msg = err.to_string();
             // Auto-reconnect once if adb lost track of the loopback tunnel or dynamic target
             if msg.contains("not found") || msg.contains("offline") || msg.contains("closed") {
+                let mut disc = tokio::process::Command::new(&self.adb_bin);
+                if let Some(home) = &self.adb_home {
+                    disc.env("HOME", home);
+                }
+                let _ = disc.args(["disconnect", &self.target]).output().await;
+
                 let mut conn = tokio::process::Command::new(&self.adb_bin);
                 if let Some(home) = &self.adb_home {
                     conn.env("HOME", home);
