@@ -47,6 +47,10 @@ impl TunnelHub {
         self.tablet_connected.store(connected, Ordering::SeqCst);
     }
 
+    pub fn is_tablet_connected(&self) -> bool {
+        self.tablet_connected.load(Ordering::SeqCst)
+    }
+
     pub async fn close_all_streams(&self) {
         self.tablet_connected.store(false, Ordering::SeqCst);
         let drained: Vec<StreamEntry> = {

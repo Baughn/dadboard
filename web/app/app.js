@@ -36,6 +36,8 @@
     tvStatus: { state: "live_tv" },
     tvLockedUntilMs: 0,
     tvBusyLabel: null,
+    tvTuningChannel: null,
+    tvTuningEscape: false,
     lastTapMs: 0,
     idleTimer: null,
     nightAwakeUntilMs: 0
@@ -212,16 +214,17 @@
     var locked = Date.now() < state.tvLockedUntilMs;
     var disabledAttr = locked ? " disabled" : "";
     var tiles = channels.slice(0, 6).map(function (ch) {
+      var tuningThis = locked && String(state.tvTuningChannel) === String(ch.number);
       return (
-        '<button class="tv-btn" data-tv-ch="' + ch.number + '" data-tv-name="' + Core.escapeHtml(ch.name) + '"' + disabledAttr + ' type="button">' +
-          '<span>' + Core.escapeHtml(ch.name) + '</span>' +
-          '<span class="ch-num">Kanal ' + ch.number + '</span>' +
+        '<button class="tv-btn' + (tuningThis ? " is-tuning" : "") + '" data-tv-ch="' + ch.number + '" data-tv-name="' + Core.escapeHtml(ch.name) + '"' + disabledAttr + ' type="button">' +
+          '<span>' + Core.escapeHtml(tuningThis ? (ch.name + " …") : ch.name) + '</span>' +
+          '<span class="ch-num">' + (tuningThis ? "Bytter kanal…" : ("Kanal " + ch.number)) + '</span>' +
         '</button>'
       );
     }).join("");
     return (
       '<div class="tv-grid">' + tiles + '</div>' +
-      '<button class="tv-escape" data-tv-escape="1"' + disabledAttr + ' type="button">' +
+      '<button class="tv-escape' + (locked && state.tvTuningEscape ? " is-tuning" : "") + '" data-tv-escape="1"' + disabledAttr + ' type="button">' +
         (locked && state.tvBusyLabel ? Core.escapeHtml(state.tvBusyLabel) : "Tilbake til vanlig TV") +
       '</button>'
     );
@@ -295,16 +298,38 @@
     }
   }
 
-  function lockTvButtons(label) {
-    state.tvLockedUntilMs = Date.now() + TV_LOCK_MS;
+  function lockTvButtons(label, channelNum, isEscape) {
+    state.tvLockedUntilMs = Date.now() + 4500;
     state.tvBusyLabel = label;
+    state.tvTuningChannel = channelNum || null;
+    state.tvTuningEscape = Boolean(isEscape);
     renderAll();
     setTimeout(function () {
-      state.tvLockedUntilMs = 0;
-      state.tvBusyLabel = null;
-      renderAll();
-    }, TV_LOCK_MS);
+      if (Date.now() >= state.tvLockedUntilMs - 50) {
+        state.tvLockedUntilMs = 0;
+        state.tvBusyLabel = null;
+        state.tvTuningChannel = null;
+        state.tvTuningEscape = false;
+        renderAll();
+      }
+    }, 4500);
   }
+
+  // Instant tactile visual feedback on first finger contact (helps dry-finger touchscreens)
+  document.addEventListener("pointerdown", function (ev) {
+    var btn = ev.target && ev.target.closest && ev.target.closest("button");
+    if (btn && !btn.disabled) {
+      btn.classList.add("is-pressed");
+    }
+  });
+  function clearPressed() {
+    document.querySelectorAll("button.is-pressed").forEach(function (b) {
+      b.classList.remove("is-pressed");
+    });
+  }
+  document.addEventListener("pointerup", clearPressed);
+  document.addEventListener("pointercancel", clearPressed);
+  document.addEventListener("pointerleave", clearPressed);
 
   document.addEventListener("click", function (ev) {
     if (ev.target && ev.target.id === "night-dim") {
@@ -346,14 +371,14 @@
     var tvCh = target.getAttribute("data-tv-ch");
     if (tvCh) {
       var name = target.getAttribute("data-tv-name") || ("kanal " + tvCh);
-      lockTvButtons("Bytter til " + name + "…");
+      lockTvButtons("Bytter til " + name + "…", tvCh, false);
       if (bridge() && typeof bridge().tvTune === "function") {
         try { bridge().tvTune(Number(tvCh)); } catch (_) {}
       }
       return;
     }
     if (target.getAttribute("data-tv-escape")) {
-      lockTvButtons("Går til vanlig TV…");
+      lockTvButtons("Går til vanlig TV…", null, true);
       if (bridge() && typeof bridge().tvEscape === "function") {
         try { bridge().tvEscape(); } catch (_) {}
       }
@@ -395,6 +420,10 @@
     },
     setTvStatus: function (statusObj) {
       state.tvStatus = statusObj || { state: "unreachable" };
+      state.tvLockedUntilMs = 0;
+      state.tvBusyLabel = null;
+      state.tvTuningChannel = null;
+      state.tvTuningEscape = false;
       renderAll();
     },
     getState: function () {

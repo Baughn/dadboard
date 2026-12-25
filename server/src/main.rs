@@ -14,6 +14,7 @@ use dadboard_server::bundle::{
     verifying_key_to_spki_b64,
 };
 use dadboard_server::db::{Database, FamilyContact, StoredBundle};
+use dadboard_server::diag::DiagLog;
 use dadboard_server::http::{AppState, ServerToTabletMsg, build_router};
 use dadboard_server::tunnel::TunnelHub;
 use dadboard_server::tv::{AdbTransport, CliAdbTransport, DisabledAdbTransport, TvController};
@@ -28,9 +29,10 @@ async fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         Some("gen-key") => cmd_gen_key(&args[2..]),
         Some("pack-bundle") => cmd_pack_bundle(&args[2..]),
+        Some("sync-bundle") => cmd_sync_bundle(&args[2..]),
         Some("serve") | None => cmd_serve().await,
         Some(other) => bail!(
-            "unknown subcommand {other:?}; expected: serve | gen-key <out.pem> | pack-bundle <web_dir> <key.pem> <db.sqlite> <version> <seq> [min_shell_version]"
+            "unknown subcommand {other:?}; expected: serve | gen-key | pack-bundle | sync-bundle"
         ),
     }
 }
@@ -77,6 +79,53 @@ fn cmd_pack_bundle(args: &[String]) -> Result<()> {
         "Stored signed bundle {version} (seq={seq}, zip_sha256={}) in {}",
         signed.zip_sha256,
         db_path.display()
+    );
+    Ok(())
+}
+
+/// Automatically packs & signs `v<N+1>` (seq = N+1) if `<web_dir>` content hash changed
+/// relative to the latest bundle stored in SQLite. Used by NixOS preStart for zero-SSH OTA!
+fn cmd_sync_bundle(args: &[String]) -> Result<()> {
+    if args.len() < 3 {
+        bail!("usage: sync-bundle <web_dir> <key.pem> <db.sqlite> [min_shell_version]");
+    }
+    let web_dir = PathBuf::from(&args[0]);
+    let key_path = PathBuf::from(&args[1]);
+    let db_path = PathBuf::from(&args[2]);
+    let min_shell: u32 = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(1);
+
+    let pem = std::fs::read_to_string(&key_path)?;
+    let sk = signing_key_from_pem(&pem)?;
+    let db = Database::open(&db_path)?;
+    let latest = db.latest_bundle()?;
+    let next_seq = latest.as_ref().map(|b| b.manifest_seq + 1).unwrap_or(1);
+    let next_ver = format!("v{next_seq}");
+    let now = Utc::now().timestamp();
+
+    let candidate = pack_directory(&web_dir, &next_ver, next_seq, min_shell, now, &sk)?;
+    if let Some(prev) = latest {
+        if prev.zip_sha256 == candidate.zip_sha256 {
+            println!(
+                "Bundle unchanged ({} seq={}, zip_sha256={})",
+                prev.version, prev.manifest_seq, prev.zip_sha256
+            );
+            return Ok(());
+        }
+    }
+
+    db.store_bundle(&StoredBundle {
+        manifest_seq: next_seq,
+        version: next_ver.clone(),
+        min_shell_version: min_shell,
+        manifest_json: candidate.manifest_json,
+        manifest_sig_b64: candidate.manifest_sig_b64,
+        zip_sha256: candidate.zip_sha256.clone(),
+        zip_bytes: candidate.zip_bytes,
+        created_at: now,
+    })?;
+    println!(
+        "Published updated signed bundle {next_ver} (seq={next_seq}, zip_sha256={})",
+        candidate.zip_sha256
     );
     Ok(())
 }
@@ -134,6 +183,7 @@ async fn cmd_serve() -> Result<()> {
         db,
         tv,
         tunnel,
+        diag: Arc::new(DiagLog::new()),
         alerts: alerts.clone(),
         alert_sink: alert_sink.clone(),
         tablet_token,

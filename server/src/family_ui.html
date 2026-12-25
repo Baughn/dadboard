@@ -50,7 +50,19 @@
         <button onclick="tvTune(2)">NRK2</button>
         <button onclick="tvTune(3)">TV 2</button>
         <button class="secondary" onclick="tvEscape()">Tilbake til vanlig TV</button>
+        <button class="secondary" onclick="tvReset()">Reset ADB-tunnel</button>
+        <button class="danger" onclick="if(confirm('Starte Altibox-boksen på nytt (tar ca. 55s)?')) tvReboot()">Restart Altibox</button>
       </div>
+    </section>
+
+    <section class="card">
+      <h2>Feilsøking fra Dublin (live logg &amp; tunnel)</h2>
+      <div id="diag-summary" class="meta" style="margin-bottom: 8px;">Laster…</div>
+      <div class="row" style="margin-bottom: 8px;">
+        <button class="secondary" onclick="loadDiag()">Oppdater logg</button>
+        <button class="secondary" onclick="pushLatestBundle()">Push siste UI-versjon</button>
+      </div>
+      <pre id="diag-log" style="max-height: 220px; overflow: auto; background: #f4f1ea; padding: 10px; border-radius: 8px; font-size: 0.78rem; margin: 0; white-space: pre-wrap;"></pre>
     </section>
 
     <section class="card">
@@ -182,17 +194,48 @@
       }
     }
 
+    let latestBundle = null;
+
+    async function loadDiag() {
+      const res = await fetch("/api/family/diagnostics");
+      const d = await res.json();
+      latestBundle = d.latest_bundle_seq ? { seq: d.latest_bundle_seq, ver: d.latest_bundle_version } : null;
+      document.getElementById("diag-summary").innerHTML = `
+        <span class="pill ${d.tablet_ws_connected ? 'ok' : 'warn'}">WS: ${d.tablet_ws_connected ? 'Tilkoblet' : 'Frakoblet'}</span>
+        <span class="pill">Altibox IP: ${escapeHtml(d.last_resolved_altibox_ip || 'ikke oppkoblet ennå')}</span>
+        <span class="pill">Siste bundle: ${escapeHtml(d.latest_bundle_version || '—')} (seq ${d.latest_bundle_seq ?? '—'})</span>
+      `;
+      document.getElementById("diag-log").textContent = (d.entries || [])
+        .map(e => `${new Date(e.ts * 1000).toLocaleTimeString("nb-NO")} [${e.category}] ${e.message}`)
+        .join("\n") || "Ingen hendelser ennå.";
+    }
+
+    async function tvReset() {
+      await fetch("/api/family/tv/reset", { method: "POST" });
+      load(); loadDiag();
+    }
+    async function tvReboot() {
+      await fetch("/api/family/tv/reboot", { method: "POST" });
+      loadDiag();
+    }
+    async function pushLatestBundle() {
+      if (!latestBundle) return;
+      await sendCmd({ type: "bundle_available", manifest_seq: latestBundle.seq, version: latestBundle.ver });
+      loadDiag();
+    }
+
     async function tvTune(ch) {
       await fetch("/api/family/tv/tune/" + ch, { method: "POST" });
-      load();
+      load(); loadDiag();
     }
     async function tvEscape() {
       await fetch("/api/family/tv/escape", { method: "POST" });
-      load();
+      load(); loadDiag();
     }
 
     load();
-    setInterval(load, 15000);
+    loadDiag();
+    setInterval(() => { load(); loadDiag(); }, 15000);
   </script>
 </body>
 </html>

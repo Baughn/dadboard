@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 /// Keep a comfortable default of 6/15 rather than blasting connected BT headphones.
 pub const ALTIBOX_DEFAULT_VOLUME: u8 = 6;
 pub const TV_COOLDOWN: Duration = Duration::from_millis(2500);
+pub const ADB_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -25,6 +26,9 @@ pub enum TvStatus {
 pub trait AdbTransport: Send + Sync {
     async fn shell(&self, cmd: &str) -> Result<String>;
     async fn reboot(&self) -> Result<()>;
+    async fn reset_connection(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Real local `adb` CLI transport (used on a wired LAN Anchor or manual dev test).
@@ -41,18 +45,12 @@ impl AdbTransport for CliAdbTransport {
         if let Err(err) = &out {
             let msg = err.to_string();
             // Auto-reconnect once if adb lost track of the loopback tunnel or dynamic target
-            if msg.contains("not found") || msg.contains("offline") || msg.contains("closed") {
-                let mut disc = tokio::process::Command::new(&self.adb_bin);
-                if let Some(home) = &self.adb_home {
-                    disc.env("HOME", home);
-                }
-                let _ = disc.args(["disconnect", &self.target]).output().await;
-
-                let mut conn = tokio::process::Command::new(&self.adb_bin);
-                if let Some(home) = &self.adb_home {
-                    conn.env("HOME", home);
-                }
-                let _ = conn.args(["connect", &self.target]).output().await;
+            if msg.contains("not found")
+                || msg.contains("offline")
+                || msg.contains("closed")
+                || msg.contains("timed out")
+            {
+                let _ = self.reset_connection().await;
                 return self.run_adb_shell(cmd).await;
             }
         }
@@ -65,11 +63,29 @@ impl AdbTransport for CliAdbTransport {
             command.env("HOME", home);
         }
         command.args(["-s", &self.target, "reboot"]);
-        let output = command.output().await.context("spawn adb reboot")?;
+        let output = tokio::time::timeout(ADB_CMD_TIMEOUT, command.output())
+            .await
+            .context("adb reboot timed out")?
+            .context("spawn adb reboot")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!("adb reboot failed: {}", stderr.trim());
         }
+        Ok(())
+    }
+
+    async fn reset_connection(&self) -> Result<()> {
+        let mut disc = tokio::process::Command::new(&self.adb_bin);
+        if let Some(home) = &self.adb_home {
+            disc.env("HOME", home);
+        }
+        let _ = tokio::time::timeout(ADB_CMD_TIMEOUT, disc.args(["disconnect", &self.target]).output()).await;
+
+        let mut conn = tokio::process::Command::new(&self.adb_bin);
+        if let Some(home) = &self.adb_home {
+            conn.env("HOME", home);
+        }
+        let _ = tokio::time::timeout(ADB_CMD_TIMEOUT, conn.args(["connect", &self.target]).output()).await;
         Ok(())
     }
 }
@@ -81,7 +97,10 @@ impl CliAdbTransport {
             command.env("HOME", home);
         }
         command.args(["-s", &self.target, "shell", cmd]);
-        let output = command.output().await.context("spawn adb shell")?;
+        let output = tokio::time::timeout(ADB_CMD_TIMEOUT, command.output())
+            .await
+            .context("adb shell timed out")?
+            .context("spawn adb shell")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!("adb shell failed ({}): {}", output.status, stderr.trim());
@@ -109,6 +128,7 @@ pub struct TvController {
     action_lock: Mutex<Option<Instant>>,
     cooldown: Duration,
     escape_delay: Duration,
+    wake_delay: Duration,
 }
 
 impl TvController {
@@ -118,6 +138,7 @@ impl TvController {
             action_lock: Mutex::new(None),
             cooldown: TV_COOLDOWN,
             escape_delay: Duration::from_millis(1200),
+            wake_delay: Duration::from_millis(2200),
         }
     }
 
@@ -132,11 +153,23 @@ impl TvController {
             action_lock: Mutex::new(None),
             cooldown,
             escape_delay,
+            wake_delay: Duration::from_millis(0),
+        }
+    }
+
+    async fn ensure_awake(&self) {
+        let was_asleep = match self.transport.shell("dumpsys power | grep mWakefulness=").await {
+            Ok(p) => p.contains("Asleep") || p.contains("Dozing"),
+            Err(_) => false,
+        };
+        let _ = self.transport.shell("input keyevent KEYCODE_WAKEUP").await;
+        if was_asleep && !self.wake_delay.is_zero() {
+            tokio::time::sleep(self.wake_delay).await;
         }
     }
 
     /// Stateless 90s-style channel tuning:
-    /// wake if needed -> pin volume 15/15 -> `KEYCODE_TV` escape -> pause -> digits -> readback.
+    /// wake if needed -> pin volume 6/15 -> `KEYCODE_TV` escape -> pause -> digits -> readback.
     /// Enforces a cooldown lock so panic-mashing never interleaves partial digit sequences.
     pub async fn tune_channel(&self, channel_number: u16) -> Result<TvStatus> {
         if channel_number == 0 || channel_number > 999 {
@@ -150,8 +183,8 @@ impl TvController {
         }
         *last_action = Some(Instant::now());
 
-        // Wake & keep Altibox STREAM_MUSIC volume at safe default (6/15 for BT audio)
-        let _ = self.transport.shell("input keyevent KEYCODE_WAKEUP").await;
+        // Wake (with settle pause if waking from standby) & keep BT STREAM_MUSIC at safe 6/15
+        self.ensure_awake().await;
         let _ = self
             .transport
             .shell(&format!(
@@ -191,7 +224,7 @@ impl TvController {
         }
         *last_action = Some(Instant::now());
 
-        let _ = self.transport.shell("input keyevent KEYCODE_WAKEUP").await;
+        self.ensure_awake().await;
         self.transport
             .shell("input keyevent KEYCODE_TV")
             .await
@@ -199,6 +232,10 @@ impl TvController {
 
         *last_action = Some(Instant::now());
         Ok(self.read_status_inner().await)
+    }
+
+    pub async fn reset_connection(&self) -> Result<()> {
+        self.transport.reset_connection().await
     }
 
     pub async fn status(&self) -> TvStatus {
@@ -361,11 +398,12 @@ mod tests {
         assert_eq!(status, TvStatus::LiveTv);
 
         let cmds = mock.commands.lock().unwrap().clone();
-        assert_eq!(cmds[0], "input keyevent KEYCODE_WAKEUP");
-        assert!(cmds[1].contains("--set 6"));
-        assert_eq!(cmds[2], "input keyevent KEYCODE_TV");
-        assert_eq!(cmds[3], "input keyevent KEYCODE_1");
-        assert_eq!(cmds[4], "input keyevent KEYCODE_2");
+        assert!(cmds[0].contains("mWakefulness"));
+        assert_eq!(cmds[1], "input keyevent KEYCODE_WAKEUP");
+        assert!(cmds[2].contains("--set 6"));
+        assert_eq!(cmds[3], "input keyevent KEYCODE_TV");
+        assert_eq!(cmds[4], "input keyevent KEYCODE_1");
+        assert_eq!(cmds[5], "input keyevent KEYCODE_2");
     }
 
     #[tokio::test]

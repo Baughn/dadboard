@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, broadcast};
 
 use crate::alerts::{AlertEngine, AlertSink};
 use crate::db::{Database, FamilyContact, NewEvent, NewMessage, NewSituation};
+use crate::diag::{DiagEntry, DiagLog};
 use crate::tunnel::TunnelHub;
 use crate::tv::TvController;
 
@@ -69,6 +70,7 @@ pub struct AppState {
     pub db: Arc<Database>,
     pub tv: Arc<TvController>,
     pub tunnel: Arc<TunnelHub>,
+    pub diag: Arc<DiagLog>,
     pub alerts: Arc<Mutex<AlertEngine>>,
     pub alert_sink: Arc<dyn AlertSink>,
     pub tablet_token: String,
@@ -99,6 +101,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/family/tv/tune/{channel}", post(family_tv_tune))
         .route("/api/family/tv/escape", post(family_tv_escape))
         .route("/api/family/tv/status", get(family_tv_status))
+        .route("/api/family/tv/reset", post(family_tv_reset))
+        .route("/api/family/tv/reboot", post(family_tv_reboot))
+        .route("/api/family/diagnostics", get(family_diagnostics))
         // Tablet :ops API (per-device Bearer token)
         .route("/api/tablet/ws", get(tablet_ws_upgrade))
         .route("/api/tablet/board", get(tablet_board))
@@ -157,6 +162,16 @@ async fn handle_tablet_ws(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.ws_tx.subscribe();
     state.tunnel.set_tablet_connected(true);
+    state.diag.push("ws", "Tablet :ops WebSocket connected");
+
+    // Automatically notify tablet of latest signed bundle right on connect so
+    // `deploy --mode switch tsugumi` hot-updates the wall UI with zero manual push!
+    if let Ok(Some(latest)) = state.db.latest_bundle() {
+        let _ = state.ws_tx.send(ServerToTabletMsg::BundleAvailable {
+            manifest_seq: latest.manifest_seq,
+            version: latest.version,
+        });
+    }
 
     let send_task = tokio::spawn(async move {
         while let Ok(cmd) = rx.recv().await {
@@ -199,6 +214,7 @@ async fn handle_tablet_ws(socket: WebSocket, state: Arc<AppState>) {
                         }
                     }
                     TabletToServerMsg::TrialBlacklisted { version, reason } => {
+                        state.diag.push("ota", format!("Trial bundle {version} rolled back & blacklisted: {reason}"));
                         let ev = {
                             let mut eng = state.alerts.lock().await;
                             eng.on_trial_blacklisted(version, reason)
@@ -221,12 +237,22 @@ async fn handle_tablet_ws(socket: WebSocket, state: Arc<AppState>) {
                         }
                     }
                     TabletToServerMsg::TcpOpened { stream_id, resolved_ip } => {
+                        state.diag.push(
+                            "tunnel",
+                            format!(
+                                "stream #{stream_id} opened -> {}",
+                                resolved_ip.as_deref().unwrap_or("unknown")
+                            ),
+                        );
                         state.tunnel.on_tablet_opened(stream_id, resolved_ip).await;
                     }
                     TabletToServerMsg::TcpData { stream_id, data_b64 } => {
                         state.tunnel.on_tablet_data(stream_id, &data_b64).await;
                     }
                     TabletToServerMsg::TcpClose { stream_id, error } => {
+                        if let Some(err) = &error {
+                            state.diag.push("tunnel", format!("stream #{stream_id} closed with error: {err}"));
+                        }
                         state.tunnel.on_tablet_close(stream_id, error).await;
                     }
                 }
@@ -236,6 +262,7 @@ async fn handle_tablet_ws(socket: WebSocket, state: Arc<AppState>) {
 
     send_task.abort();
     state.tunnel.close_all_streams().await;
+    state.diag.push("ws", "Tablet :ops WebSocket disconnected");
 }
 
 async fn tablet_board(
@@ -327,10 +354,26 @@ async fn tablet_tv_tune(
 ) -> Result<Json<crate::tv::TvStatus>, StatusCode> {
     check_tablet_auth(&headers, &state.tablet_token)?;
     let _ = state.db.record_tap_activity(Utc::now().timestamp());
+    let t0 = std::time::Instant::now();
     match state.tv.tune_channel(channel).await {
-        Ok(status) => Ok(Json(status)),
-        Err(e) if e.to_string().contains("tv_busy") => Err(StatusCode::TOO_MANY_REQUESTS),
-        Err(_) => Err(StatusCode::BAD_GATEWAY),
+        Ok(status) => {
+            state.diag.push(
+                "tv",
+                format!("tablet tune ch {channel} -> {:?} ({}ms)", status, t0.elapsed().as_millis()),
+            );
+            Ok(Json(status))
+        }
+        Err(e) if e.to_string().contains("tv_busy") => {
+            state.diag.push("tv", format!("tablet tune ch {channel} -> busy/debounced"));
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        }
+        Err(e) => {
+            state.diag.push(
+                "tv",
+                format!("tablet tune ch {channel} FAILED ({}ms): {e}", t0.elapsed().as_millis()),
+            );
+            Err(StatusCode::BAD_GATEWAY)
+        }
     }
 }
 
@@ -340,10 +383,23 @@ async fn tablet_tv_escape(
 ) -> Result<Json<crate::tv::TvStatus>, StatusCode> {
     check_tablet_auth(&headers, &state.tablet_token)?;
     let _ = state.db.record_tap_activity(Utc::now().timestamp());
+    let t0 = std::time::Instant::now();
     match state.tv.back_to_live_tv().await {
-        Ok(status) => Ok(Json(status)),
+        Ok(status) => {
+            state.diag.push(
+                "tv",
+                format!("tablet escape -> {:?} ({}ms)", status, t0.elapsed().as_millis()),
+            );
+            Ok(Json(status))
+        }
         Err(e) if e.to_string().contains("tv_busy") => Err(StatusCode::TOO_MANY_REQUESTS),
-        Err(_) => Err(StatusCode::BAD_GATEWAY),
+        Err(e) => {
+            state.diag.push(
+                "tv",
+                format!("tablet escape FAILED ({}ms): {e}", t0.elapsed().as_millis()),
+            );
+            Err(StatusCode::BAD_GATEWAY)
+        }
     }
 }
 
@@ -548,25 +604,74 @@ async fn family_tv_tune(
     Path(channel): Path<u16>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<crate::tv::TvStatus>, StatusCode> {
+    let t0 = std::time::Instant::now();
     match state.tv.tune_channel(channel).await {
-        Ok(st) => Ok(Json(st)),
+        Ok(st) => {
+            state.diag.push("tv", format!("family tune ch {channel} -> {:?} ({}ms)", st, t0.elapsed().as_millis()));
+            Ok(Json(st))
+        }
         Err(e) if e.to_string().contains("tv_busy") => Err(StatusCode::TOO_MANY_REQUESTS),
-        Err(_) => Err(StatusCode::BAD_GATEWAY),
+        Err(e) => {
+            state.diag.push("tv", format!("family tune ch {channel} FAILED ({}ms): {e}", t0.elapsed().as_millis()));
+            Err(StatusCode::BAD_GATEWAY)
+        }
     }
 }
 
 async fn family_tv_escape(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<crate::tv::TvStatus>, StatusCode> {
+    let t0 = std::time::Instant::now();
     match state.tv.back_to_live_tv().await {
-        Ok(st) => Ok(Json(st)),
+        Ok(st) => {
+            state.diag.push("tv", format!("family escape -> {:?} ({}ms)", st, t0.elapsed().as_millis()));
+            Ok(Json(st))
+        }
         Err(e) if e.to_string().contains("tv_busy") => Err(StatusCode::TOO_MANY_REQUESTS),
-        Err(_) => Err(StatusCode::BAD_GATEWAY),
+        Err(e) => {
+            state.diag.push("tv", format!("family escape FAILED ({}ms): {e}", t0.elapsed().as_millis()));
+            Err(StatusCode::BAD_GATEWAY)
+        }
     }
 }
 
 async fn family_tv_status(State(state): State<Arc<AppState>>) -> Json<crate::tv::TvStatus> {
-    Json(state.tv.status().await)
+    let t0 = std::time::Instant::now();
+    let st = state.tv.status().await;
+    state.diag.push("tv", format!("status -> {:?} ({}ms)", st, t0.elapsed().as_millis()));
+    Json(st)
+}
+
+async fn family_tv_reset(State(state): State<Arc<AppState>>) -> StatusCode {
+    state.diag.push("tv", "Manual ADB tunnel reset requested");
+    let _ = state.tv.reset_connection().await;
+    StatusCode::OK
+}
+
+async fn family_tv_reboot(State(state): State<Arc<AppState>>) -> Result<StatusCode, StatusCode> {
+    state.diag.push("tv", "Remote Altibox `adb reboot` requested");
+    state.tv.reboot().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Serialize)]
+struct DiagnosticsResponse {
+    tablet_ws_connected: bool,
+    last_resolved_altibox_ip: Option<String>,
+    latest_bundle_version: Option<String>,
+    latest_bundle_seq: Option<u64>,
+    entries: Vec<DiagEntry>,
+}
+
+async fn family_diagnostics(State(state): State<Arc<AppState>>) -> Json<DiagnosticsResponse> {
+    let latest = state.db.latest_bundle().ok().flatten();
+    Json(DiagnosticsResponse {
+        tablet_ws_connected: state.tunnel.is_tablet_connected(),
+        last_resolved_altibox_ip: state.tunnel.last_resolved_ip().await,
+        latest_bundle_version: latest.as_ref().map(|b| b.version.clone()),
+        latest_bundle_seq: latest.as_ref().map(|b| b.manifest_seq),
+        entries: state.diag.recent(),
+    })
 }
 
 async fn family_ui_html() -> Html<&'static str> {
@@ -606,6 +711,7 @@ mod tests {
             db,
             tv,
             tunnel,
+            diag: Arc::new(DiagLog::new()),
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
             alert_sink: sink.clone(),
             tablet_token: "super-secret-tablet-token".into(),

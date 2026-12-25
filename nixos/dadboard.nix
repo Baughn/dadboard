@@ -99,17 +99,11 @@ in
           ''}
         ''}
         ${lib.optionalString (cfg.bundleSigningKeyFile != null && cfg.webAppDir != null) ''
-          DB=/var/lib/dadboard/dadboard.sqlite
-          HAS_BUNDLE=0
-          if [ -f "$DB" ]; then
-            HAS_BUNDLE="$(sqlite3 "$DB" "SELECT COUNT(*) FROM bundles;" 2>/dev/null || echo 0)"
-          fi
-          if [ "$HAS_BUNDLE" = "0" ]; then
-            ${cfg.package}/bin/dadboard-server pack-bundle \
-              ${lib.escapeShellArg cfg.webAppDir} \
-              ${lib.escapeShellArg cfg.bundleSigningKeyFile} \
-              "$DB" v1 1 1
-          fi
+          ${cfg.package}/bin/dadboard-server sync-bundle \
+            ${lib.escapeShellArg cfg.webAppDir} \
+            ${lib.escapeShellArg cfg.bundleSigningKeyFile} \
+            /var/lib/dadboard/dadboard.sqlite \
+            1
         ''}
       '';
 

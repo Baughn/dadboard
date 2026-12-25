@@ -31,6 +31,75 @@ html, body {
   font-family: -apple-system, BlinkMacSystemFont, "Roboto", "Segoe UI", sans-serif;
 }
 
+button {
+  transition: transform 110ms ease, background-color 110ms ease, border-color 110ms ease, box-shadow 110ms ease;
+  touch-action: manipulation;
+}
+
+button:active,
+button.is-pressed {
+  transform: scale(0.95);
+  box-shadow: inset 0 3px 8px rgba(0, 0, 0, 0.22);
+}
+
+.btn-expand:active,
+.btn-expand.is-pressed,
+.btn-back:active,
+.btn-back.is-pressed,
+.btn-page:active,
+.btn-page.is-pressed {
+  background: #DFD8CA;
+  border-color: var(--ink);
+}
+
+.btn-ack:active,
+.btn-ack.is-pressed {
+  background: var(--green);
+  color: #FFFFFF;
+}
+
+.rail-tab:active,
+.rail-tab.is-pressed {
+  background: #333333;
+  color: #FFFFFF;
+}
+
+.tv-btn:active,
+.tv-btn.is-pressed {
+  background: var(--tv);
+  color: #FFFFFF;
+}
+
+.tv-btn:active .ch-num,
+.tv-btn.is-pressed .ch-num {
+  color: #DCE5EE;
+}
+
+.tv-btn.is-tuning {
+  background: var(--tv);
+  color: #FFFFFF;
+  border-color: #16222E;
+  animation: pulse-tune 900ms ease-in-out infinite;
+}
+
+.tv-btn.is-tuning .ch-num {
+  color: #DCE5EE;
+}
+
+.tv-escape:active,
+.tv-escape.is-pressed {
+  background: #16222E;
+}
+
+.tv-escape.is-tuning {
+  animation: pulse-tune 900ms ease-in-out infinite;
+}
+
+@keyframes pulse-tune {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.72; }
+}
+
 .hidden { display: none !important; }
 
 .night-dim {
