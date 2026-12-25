@@ -263,19 +263,24 @@ html, body {
   color: var(--tv);
 }
 
+.q-tv .q-body {
+  gap: 8px;
+}
+
 .tv-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 10px;
+  gap: 8px;
 }
 
 .tv-btn {
-  min-height: 76px;
+  min-height: 68px;
+  padding: 4px 6px;
   border-radius: 14px;
   border: 2px solid var(--tv);
   background: #FFFFFF;
   color: var(--ink);
-  font-size: 25px;
+  font-size: 24px;
   font-weight: 700;
   cursor: pointer;
   display: flex;
@@ -285,7 +290,7 @@ html, body {
 }
 
 .tv-btn .ch-num {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 500;
   color: var(--ink-muted);
 }
@@ -296,12 +301,12 @@ html, body {
 
 .tv-escape {
   margin-top: auto;
-  min-height: 66px;
+  min-height: 64px;
   border-radius: 14px;
   border: 2px solid var(--tv);
   background: var(--tv);
   color: #FFFFFF;
-  font-size: 24px;
+  font-size: 23px;
   font-weight: 700;
   cursor: pointer;
 }

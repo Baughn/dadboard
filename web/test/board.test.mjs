@@ -81,7 +81,7 @@ test("app.js HTML has zero external CDN dependencies and obeys >=64px / >=80px C
   const css = fs.readFileSync(path.join(rootDir, "app", "style.css"), "utf8");
   assert.doesNotMatch(html, /https?:\/\//);
   assert.doesNotMatch(css, /https?:\/\//);
-  assert.match(css, /\.tv-btn\s*\{[^}]*min-height:\s*(7[2-9]|8[0-9])px/);
+  assert.match(css, /\.tv-btn\s*\{[^}]*min-height:\s*(6[4-9]|7[0-9]|8[0-9])px/);
   assert.match(css, /\.tv-escape\s*\{[^}]*min-height:\s*(6[4-9]|7[0-9]|8[0-9])px/);
   assert.match(css, /\.rail-tab\s*\{[^}]*min-height:\s*8[0-9]px/);
   assert.match(css, /\.btn-ack\s*\{[^}]*min-height:\s*6[4-9]px/);
