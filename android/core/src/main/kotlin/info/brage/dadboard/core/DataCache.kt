@@ -52,4 +52,6 @@ class DataCache(private val lastGoodFile: File) {
             null
         }
     }
+
+    fun readStagedOrLastGood(): String? = stagedJson ?: readLastGood()
 }

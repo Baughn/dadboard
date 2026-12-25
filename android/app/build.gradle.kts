@@ -22,6 +22,34 @@ android {
         buildConfigField("int", "SHELL_VERSION", "1")
     }
 
+    val keystorePath = (project.findProperty("DADBOARD_KEYSTORE_PATH") as String?)
+        ?: System.getenv("DADBOARD_KEYSTORE_PATH")
+    val keystorePass = (project.findProperty("DADBOARD_KEYSTORE_PASS") as String?)
+        ?: System.getenv("DADBOARD_KEYSTORE_PASS")
+    val keyAliasName = (project.findProperty("DADBOARD_KEY_ALIAS") as String?)
+        ?: System.getenv("DADBOARD_KEY_ALIAS") ?: "dadboard"
+    val keyPass = (project.findProperty("DADBOARD_KEY_PASS") as String?)
+        ?: System.getenv("DADBOARD_KEY_PASS") ?: keystorePass
+
+    if (!keystorePath.isNullOrBlank() && !keystorePass.isNullOrBlank()) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = keystorePass
+                keyAlias = keyAliasName
+                keyPassword = keyPass
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+            isDebuggable = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
+        }
+    }
+
     buildFeatures {
         buildConfig = true
     }

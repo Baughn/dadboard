@@ -96,6 +96,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setShowWhenLocked(true)
+        setTurnScreenOn(true)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         AdminReceiver.applyDeviceOwnerPolicies(this)
         try { startLockTask() } catch (_: Throwable) {}
@@ -240,16 +242,24 @@ class MainActivity : Activity() {
             return
         }
         val view = window.decorView
-        val bmp = Bitmap.createBitmap(view.width.coerceAtLeast(1), view.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val w = view.width.coerceAtLeast(1)
+        val h = view.height.coerceAtLeast(1)
+        val targetW = if (w > 1280) w / 2 else w
+        val targetH = if (h > 1280) h / 2 else h
+        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
         PixelCopy.request(window, bmp, { result ->
             if (result == PixelCopy.SUCCESS) {
-                val out = ByteArrayOutputStream()
-                bmp.compress(Bitmap.CompressFormat.JPEG, 70, out)
-                val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                sendToOps(Intent(ACTION_UI_TO_OPS).apply {
-                    putExtra("event", "screenshot_ready")
-                    putExtra("jpeg_b64", b64)
-                })
+                try {
+                    val outFile = File(filesDir, "latest_screenshot.jpg")
+                    java.io.FileOutputStream(outFile).use { fos ->
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 72, fos)
+                        fos.flush()
+                    }
+                    sendToOps(Intent(ACTION_UI_TO_OPS).apply {
+                        putExtra("event", "screenshot_ready")
+                        putExtra("file", outFile.absolutePath)
+                    })
+                } catch (_: Throwable) {}
             }
             bmp.recycle()
         }, handler)
@@ -300,7 +310,13 @@ class MainActivity : Activity() {
 
     inner class JsBridge {
         @JavascriptInterface fun ready(version: String) {
-            handler.post { applyActions(watchdog.onReady(version, SystemClock.elapsedRealtime())) }
+            handler.post {
+                applyActions(watchdog.onReady(version, SystemClock.elapsedRealtime()))
+                if (watchdog.active.slot != Slot.FACTORY) {
+                    dataCache.readStagedOrLastGood()?.let { pushBoardJsonToWebView(it) }
+                    notifyOps("request_sync")
+                }
+            }
         }
         @JavascriptInterface fun heartbeat() {
             handler.post {

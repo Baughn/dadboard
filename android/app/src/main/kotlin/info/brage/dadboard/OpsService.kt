@@ -59,6 +59,7 @@ class OpsService : Service() {
                     lastBlacklisted = intent.getStringArrayListExtra("blacklisted") ?: lastBlacklisted
                     sendHeartbeatOverWs()
                 }
+                "request_sync" -> io.execute { syncBoardNow() }
                 "trial_blacklisted" -> {
                     val obj = JSONObject()
                         .put("type", "trial_blacklisted")
@@ -67,11 +68,16 @@ class OpsService : Service() {
                     ws?.send(obj.toString())
                 }
                 "tap_activity" -> ws?.send(JSONObject().put("type", "tap_activity").toString())
-                "screenshot_ready" -> {
-                    val obj = JSONObject()
-                        .put("type", "screenshot_result")
-                        .put("jpeg_b64", intent.getStringExtra("jpeg_b64"))
-                    ws?.send(obj.toString())
+                "screenshot_ready" -> io.execute {
+                    val path = intent.getStringExtra("file") ?: return@execute
+                    try {
+                        val bytes = File(path).readBytes()
+                        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        val obj = JSONObject()
+                            .put("type", "screenshot_result")
+                            .put("jpeg_b64", b64)
+                        ws?.send(obj.toString())
+                    } catch (_: Throwable) {}
                 }
                 "screenshot_paused" -> {
                     val obj = JSONObject()
