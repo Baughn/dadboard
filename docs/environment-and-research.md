@@ -9,7 +9,9 @@ All facts below were empirically verified on 2026-12-22 in father's apartment in
 - **IPv4 Subnet:** `192.168.10.0/24`, search domain `.lan`
 - **IPv6 Prefix:** `2a01:799:1396:8b01::/64` (native dual-stack Altibox fiber!)
 - **Gateway & DNS:** `192.168.10.1` (`34d50955e830.lan`) and `2a01:799:1396:8b01::1`
-- **Important Altibox Router Note:** Altibox manages Genexis DHCP reservations via the **Altibox *Mine Sider* portal** (not just local `.1`). Pin DHCP reservations for `.87` (Altibox box), the Lenovo tablet (with Wi-Fi MAC randomization disabled), and any LAN Anchor / Shelly plug there.
+- **Important Altibox Router Note (Updated 2026-12-25):** Altibox disables the local web UI on `.1` and manages DHCP reservations exclusively via the *Mine Sider* portal, which is currently inaccessible (login emails failing to arrive). **Design assumption: NO static LAN IPs.** All components must handle DHCP IP changes automatically:
+  - Tablet ↔ `tsugumi` uses outbound HTTPS/WS + Tailscale (completely LAN-IP independent).
+  - Tablet `:ops` locates the Altibox box dynamically via Android `NsdManager` mDNS discovery (`_googlecast._tcp.` matching Cast UUID `2ff83ce8-5c7d-bd30-90d9-1cd7f9bfbf6d` or `_androidtvremote2._tcp.` matching `TV i stuen`), caching the last working IP (`192.168.10.87` initial seed) and re-discovering automatically on connect failure.
 
 ### Discovered Hosts (9 Active on 2026-12-22)
 

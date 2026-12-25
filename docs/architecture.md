@@ -115,8 +115,8 @@ If available locally (e.g., Kjell & Company / Elkjøp):
 2. **1× Shelly Plug S** on the **Altibox Modell A power brick (`.87`)** only — lets Svein hard-reboot a wedged TV box from Dublin without asking an 84-year-old to crawl behind the cabinet.
    - *(Never put a cycling Shelly plug on the tablet charger; USB power toggling wakes Android screens with a chime at 03:00.)*
 
-### Tablet-Only TV Control Fallback (If No Pi Locally)
-`:ops` multiplexes a ~40-LOC **dumb TCP byte-forwarder** over its persistent WebSocket, explicitly binding LAN sockets to `TRANSPORT_WIFI` (`wifiNetwork.socketFactory.createSocket("192.168.10.87", 5555)` — survives `!NET_CAPABILITY_VALIDATED` Wi-Fi states). The Rust server on `tsugumi` speaks ADB (`5555`) through that byte pipe using the backed-up Dadboard RSA key—keeping **0 LOC of TV protocol logic** on Android.
+### Tablet-Only TV Control (Dynamic LAN IP — Zero Pi & Zero Static DHCP Required)
+`:ops` multiplexes a compact **dumb TCP byte-forwarder** over its persistent WebSocket, explicitly binding LAN sockets to `TRANSPORT_WIFI` (`wifiNetwork.socketFactory.createSocket(resolvedIp, 5555)` — survives `!NET_CAPABILITY_VALIDATED` Wi-Fi states). Because Altibox *Mine Sider* DHCP reservations are unavailable, `:ops` resolves the Altibox box dynamically via Android `NsdManager` mDNS discovery (`_googlecast._tcp.` Cast UUID `2ff83ce8-5c7d-bd30-90d9-1cd7f9bfbf6d` / `_androidtvremote2._tcp.` `"TV i stuen"`), caching the last working IP and re-discovering automatically if a DHCP lease changes. On `tsugumi`, the Rust server exposes a local loopback TCP bridge (`127.0.0.1:15555`) piped through that WebSocket so standard `adb` speaks directly to the Altibox box using the backed-up Dadboard RSA key—keeping **0 LOC of TV/ADB protocol logic** on Android.
 
 ---
 

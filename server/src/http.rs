@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, broadcast};
 
 use crate::alerts::{AlertEngine, AlertSink};
 use crate::db::{Database, FamilyContact, NewEvent, NewMessage, NewSituation};
+use crate::tunnel::TunnelHub;
 use crate::tv::TvController;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +26,9 @@ pub enum ServerToTabletMsg {
     RollbackTo { version: String },
     ForceFactory,
     RequestScreenshot,
+    TcpOpen { stream_id: u64, target: String, port: u16 },
+    TcpData { stream_id: u64, data_b64: String },
+    TcpClose { stream_id: u64 },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -47,11 +51,24 @@ pub enum TabletToServerMsg {
         jpeg_b64: Option<String>,
         paused_for_privacy: Option<bool>,
     },
+    TcpOpened {
+        stream_id: u64,
+        resolved_ip: Option<String>,
+    },
+    TcpData {
+        stream_id: u64,
+        data_b64: String,
+    },
+    TcpClose {
+        stream_id: u64,
+        error: Option<String>,
+    },
 }
 
 pub struct AppState {
     pub db: Arc<Database>,
     pub tv: Arc<TvController>,
+    pub tunnel: Arc<TunnelHub>,
     pub alerts: Arc<Mutex<AlertEngine>>,
     pub alert_sink: Arc<dyn AlertSink>,
     pub tablet_token: String,
@@ -139,6 +156,7 @@ async fn tablet_ws_upgrade(
 async fn handle_tablet_ws(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.ws_tx.subscribe();
+    state.tunnel.set_tablet_connected(true);
 
     let send_task = tokio::spawn(async move {
         while let Ok(cmd) = rx.recv().await {
@@ -202,12 +220,22 @@ async fn handle_tablet_ws(socket: WebSocket, state: Arc<AppState>) {
                             }
                         }
                     }
+                    TabletToServerMsg::TcpOpened { stream_id, resolved_ip } => {
+                        state.tunnel.on_tablet_opened(stream_id, resolved_ip).await;
+                    }
+                    TabletToServerMsg::TcpData { stream_id, data_b64 } => {
+                        state.tunnel.on_tablet_data(stream_id, &data_b64).await;
+                    }
+                    TabletToServerMsg::TcpClose { stream_id, error } => {
+                        state.tunnel.on_tablet_close(stream_id, error).await;
+                    }
                 }
             }
         }
     }
 
     send_task.abort();
+    state.tunnel.close_all_streams().await;
 }
 
 async fn tablet_board(
@@ -573,9 +601,11 @@ mod tests {
         let tv = Arc::new(TvController::new(Arc::new(DisabledAdbTransport)));
         let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
         let (ws_tx, _) = broadcast::channel(32);
+        let tunnel = TunnelHub::new(ws_tx.clone());
         let state = Arc::new(AppState {
             db,
             tv,
+            tunnel,
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
             alert_sink: sink.clone(),
             tablet_token: "super-secret-tablet-token".into(),

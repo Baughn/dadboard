@@ -61,7 +61,8 @@ Do **not** violate these without explicit discussion with the user:
    - Commit `last_good_data.json` only **after** JS renders cleanly (`ackDataRender(hash)`), with independent UI Error Boundaries per grid zone.
 4. **Transport: pure-Kotlin `OkHttp` HTTPS + Persistent WebSocket inside `:ops` (zero `VpnService`):**
    - Leaves Android's single OS `VpnService` slot **free** for official **Tailscale Android APK** (`tag:dadboard`, key-expiry disabled, `Block without VPN = OFF`) as an independent out-of-band recovery path.
-5. **Altibox TV (`192.168.10.87`) control uses ADB (`5555`) primary + `androidtvremote2` (`6466`) secondary:**
+5. **Altibox TV control uses ADB (`5555`) primary + `androidtvremote2` (`6466`) secondary, with ZERO static-IP assumption:**
+   - Altibox *Mine Sider* is inaccessible, so assume DHCP IPs may change after router reboots. `:ops` resolves the Altibox box dynamically via `NsdManager` mDNS (`_googlecast._tcp.` UUID `2ff83ce8-5c7d-bd30-90d9-1cd7f9bfbf6d` / `_androidtvremote2._tcp.` `"TV i stuen"`) with last-known-IP caching (`192.168.10.87` seed) and forwards TCP bytes over the `:ops` WebSocket to `tsugumi`'s loopback ADB bridge.
    - `adb shell input keyevent KEYCODE_TV` is the empirically proven stateless escape from any app/menu back to Live TV (`no.altibox.stb`); `androidtvremote2` swallows `KEYCODE_TV`.
    - Keep Altibox `STREAM_MUSIC` default volume at **`6/15`** (it controls connected Bluetooth headphones, while the physical remote's volume buttons control the TV directly).
    - Always back up both the dedicated ADB keypair and the `6467` PEM cert to Dublin.

@@ -37,17 +37,20 @@ pub struct CliAdbTransport {
 #[async_trait]
 impl AdbTransport for CliAdbTransport {
     async fn shell(&self, cmd: &str) -> Result<String> {
-        let mut command = tokio::process::Command::new(&self.adb_bin);
-        if let Some(home) = &self.adb_home {
-            command.env("HOME", home);
+        let out = self.run_adb_shell(cmd).await;
+        if let Err(err) = &out {
+            let msg = err.to_string();
+            // Auto-reconnect once if adb lost track of the loopback tunnel or dynamic target
+            if msg.contains("not found") || msg.contains("offline") || msg.contains("closed") {
+                let mut conn = tokio::process::Command::new(&self.adb_bin);
+                if let Some(home) = &self.adb_home {
+                    conn.env("HOME", home);
+                }
+                let _ = conn.args(["connect", &self.target]).output().await;
+                return self.run_adb_shell(cmd).await;
+            }
         }
-        command.args(["-s", &self.target, "shell", cmd]);
-        let output = command.output().await.context("spawn adb shell")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("adb shell failed ({}): {}", output.status, stderr.trim());
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        out
     }
 
     async fn reboot(&self) -> Result<()> {
@@ -62,6 +65,22 @@ impl AdbTransport for CliAdbTransport {
             bail!("adb reboot failed: {}", stderr.trim());
         }
         Ok(())
+    }
+}
+
+impl CliAdbTransport {
+    async fn run_adb_shell(&self, cmd: &str) -> Result<String> {
+        let mut command = tokio::process::Command::new(&self.adb_bin);
+        if let Some(home) = &self.adb_home {
+            command.env("HOME", home);
+        }
+        command.args(["-s", &self.target, "shell", cmd]);
+        let output = command.output().await.context("spawn adb shell")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("adb shell failed ({}): {}", output.status, stderr.trim());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 }
 

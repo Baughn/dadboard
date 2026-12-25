@@ -10,7 +10,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.IBinder
+import android.util.Base64
 import info.brage.dadboard.core.BundleVerifier
+import info.brage.dadboard.core.TargetResolver
 import info.brage.dadboard.core.WatchdogStateMachine
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -27,15 +29,19 @@ import java.util.concurrent.TimeUnit
 /**
  * Isolated `:ops` process service (android:process=":ops").
  * Keeps outbound OkHttp HTTPS + persistent WebSocket, signed bundle updates,
- * and remote recovery alive even if the WebView/GPU process hangs.
+ * remote recovery, and the zero-static-IP Altibox TCP byte-forwarder alive
+ * even if the WebView/GPU process hangs.
  */
 class OpsService : Service() {
-    private val io = Executors.newSingleThreadExecutor()
+    private val io = Executors.newCachedThreadPool()
     private val client = OkHttpClient.Builder()
         .pingInterval(25, TimeUnit.SECONDS)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
+
+    private lateinit var tcpForwarder: LanTcpForwarder
+    private lateinit var targetResolver: TargetResolver
 
     @Volatile private var ws: WebSocket? = null
     @Volatile private var lastVersion: String = "factory"
@@ -94,6 +100,12 @@ class OpsService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        tcpForwarder = LanTcpForwarder(this)
+        val discovery = AltiboxDiscovery(this)
+        targetResolver = TargetResolver(initialAltiboxIp = "192.168.10.87") {
+            discovery.discoverIps()
+        }
+
         startForegroundNotification()
         registerReceiver(uiReceiver, IntentFilter(MainActivity.ACTION_UI_TO_OPS), Context.RECEIVER_NOT_EXPORTED)
         connectWs()
@@ -107,6 +119,7 @@ class OpsService : Service() {
 
     override fun onDestroy() {
         unregisterReceiver(uiReceiver)
+        tcpForwarder.closeAll()
         ws?.close(1000, "shutdown")
         io.shutdownNow()
         super.onDestroy()
@@ -154,11 +167,24 @@ class OpsService : Service() {
                         "force_factory" -> sendToUi("force_factory")
                         "rollback_to" -> sendToUi("rollback_known_good")
                         "request_screenshot" -> sendToUi("request_screenshot")
+                        "tcp_open" -> handleTcpOpen(
+                            webSocket,
+                            obj.getLong("stream_id"),
+                            obj.getString("target"),
+                            obj.getInt("port")
+                        )
+                        "tcp_data" -> {
+                            val id = obj.getLong("stream_id")
+                            val raw = Base64.decode(obj.getString("data_b64"), Base64.DEFAULT)
+                            io.execute { tcpForwarder.write(id, raw) }
+                        }
+                        "tcp_close" -> tcpForwarder.close(obj.getLong("stream_id"))
                     }
                 } catch (_: Throwable) {}
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                tcpForwarder.closeAll()
                 sendToUi("online_state", "online", false)
                 io.execute {
                     Thread.sleep(5000)
@@ -166,6 +192,47 @@ class OpsService : Service() {
                 }
             }
         })
+    }
+
+    private fun handleTcpOpen(webSocket: WebSocket, streamId: Long, target: String, port: Int) {
+        io.execute {
+            val opened = targetResolver.connect(target) { ip ->
+                val ok = tcpForwarder.tryOpenStream(
+                    streamId = streamId,
+                    host = ip,
+                    port = port,
+                    onChunk = { chunk ->
+                        val msg = JSONObject()
+                            .put("type", "tcp_data")
+                            .put("stream_id", streamId)
+                            .put("data_b64", Base64.encodeToString(chunk, Base64.NO_WRAP))
+                        webSocket.send(msg.toString())
+                    },
+                    onClose = { err ->
+                        val msg = JSONObject()
+                            .put("type", "tcp_close")
+                            .put("stream_id", streamId)
+                        if (err != null) msg.put("error", err)
+                        webSocket.send(msg.toString())
+                    }
+                )
+                if (ok) Unit else null
+            }
+
+            if (opened != null) {
+                val msg = JSONObject()
+                    .put("type", "tcp_opened")
+                    .put("stream_id", streamId)
+                    .put("resolved_ip", opened.first)
+                webSocket.send(msg.toString())
+            } else {
+                val msg = JSONObject()
+                    .put("type", "tcp_close")
+                    .put("stream_id", streamId)
+                    .put("error", "target_unreachable:$target:$port")
+                webSocket.send(msg.toString())
+            }
+        }
     }
 
     private fun sendHeartbeatOverWs() {

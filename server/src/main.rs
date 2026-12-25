@@ -15,6 +15,7 @@ use dadboard_server::bundle::{
 };
 use dadboard_server::db::{Database, FamilyContact, StoredBundle};
 use dadboard_server::http::{AppState, ServerToTabletMsg, build_router};
+use dadboard_server::tunnel::TunnelHub;
 use dadboard_server::tv::{AdbTransport, CliAdbTransport, DisabledAdbTransport, TvController};
 
 #[tokio::main]
@@ -93,18 +94,37 @@ async fn cmd_serve() -> Result<()> {
     let discord_webhook = std::env::var("DADBOARD_DISCORD_WEBHOOK_URL").ok();
 
     let db = Arc::new(Database::open(&db_path)?);
-    let transport: Arc<dyn AdbTransport> = match std::env::var("DADBOARD_ADB_TARGET") {
-        Ok(target) if !target.trim().is_empty() => Arc::new(CliAdbTransport {
+    let (ws_tx, _) = broadcast::channel::<ServerToTabletMsg>(128);
+    let tunnel = TunnelHub::new(ws_tx.clone());
+
+    // Optional loopback ADB tunnel bridged over the tablet's WebSocket (zero static IP needed!)
+    let tunnel_target = if let Ok(port_str) = std::env::var("DADBOARD_ADB_TUNNEL_PORT") {
+        let port: u16 = port_str.parse().context("parse DADBOARD_ADB_TUNNEL_PORT")?;
+        let addr = tunnel
+            .spawn_loopback_bridge(port, "altibox".to_string(), 5555)
+            .await?;
+        tracing::info!(%addr, "Loopback Altibox ADB tunnel listening");
+        Some(addr.to_string())
+    } else {
+        None
+    };
+
+    let adb_target = std::env::var("DADBOARD_ADB_TARGET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or(tunnel_target);
+
+    let transport: Arc<dyn AdbTransport> = match adb_target {
+        Some(target) => Arc::new(CliAdbTransport {
             adb_bin: std::env::var("DADBOARD_ADB_BIN").unwrap_or_else(|_| "adb".to_string()),
             target,
             adb_home: std::env::var("DADBOARD_ADB_HOME").ok(),
         }),
-        _ => Arc::new(DisabledAdbTransport),
+        None => Arc::new(DisabledAdbTransport),
     };
     let tv = Arc::new(TvController::new(transport));
     let alerts = Arc::new(Mutex::new(AlertEngine::new()));
     let alert_sink: Arc<dyn AlertSink> = Arc::new(DiscordWebhookSink::new(discord_webhook));
-    let (ws_tx, _) = broadcast::channel::<ServerToTabletMsg>(64);
 
     let family_contacts = parse_contacts(
         &std::env::var("DADBOARD_FAMILY_CONTACTS").unwrap_or_default(),
@@ -113,6 +133,7 @@ async fn cmd_serve() -> Result<()> {
     let state = Arc::new(AppState {
         db,
         tv,
+        tunnel,
         alerts: alerts.clone(),
         alert_sink: alert_sink.clone(),
         tablet_token,
