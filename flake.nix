@@ -11,8 +11,6 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
     in
     {
-      nixosModules.default = import ./nixos/dadboard.nix;
-
       devShells = forAllSystems (system:
         let
           pkgs = import nixpkgs {

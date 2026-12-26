@@ -38,7 +38,7 @@ inputs = {
 };
 ```
 
-Import `dadboard.nixosModules.default` in `tsugumi`'s module list.
+> **Note:** The NixOS module for `tsugumi` now lives directly in `Baughn/machine-config` (`machines/tsugumi/dadboard.nix`); `dadboard` no longer exports `nixosModules.default`. Future NixOS changes go through `machine-config`.
 
 ---
 
