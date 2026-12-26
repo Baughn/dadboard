@@ -5,12 +5,15 @@ use serde::Serialize;
 pub const NORMAL_SILENCE_SECS: i64 = 300; // 5 min
 pub const POST_DEPLOY_SILENCE_SECS: i64 = 120; // 2 min
 pub const POST_DEPLOY_WINDOW_SECS: i64 = 600; // 10 min after deploy
+pub const IMAP_FAILURE_ALERT_SECS: i64 = 7200; // 2 hours
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlertEvent {
     TabletOffline { silent_secs: i64, post_deploy: bool },
     TabletRecovered { offline_secs: i64 },
     TrialBlacklisted { version: String, reason: String },
+    ImapFailing { failing_secs: i64, last_error: String },
+    ImapRecovered,
 }
 
 impl AlertEvent {
@@ -35,6 +38,13 @@ impl AlertEvent {
                     "🚨 **Dadboard**: Rolled back and blacklisted trial bundle `{version}` ({reason})."
                 )
             }
+            AlertEvent::ImapFailing { failing_secs, last_error } => {
+                format!(
+                    "⚠️ **Dadboard**: Gmail IMAP poller failing for {}m ({last_error}). Check App Password.",
+                    failing_secs / 60
+                )
+            }
+            AlertEvent::ImapRecovered => "✅ **Dadboard**: Gmail IMAP poller recovered.".to_string(),
         }
     }
 }
@@ -47,6 +57,8 @@ pub struct AlertEngine {
     last_heartbeat_epoch: Option<i64>,
     last_deploy_epoch: Option<i64>,
     offline_alert_sent_at: Option<i64>,
+    imap_first_error_at: Option<i64>,
+    imap_alert_sent: bool,
 }
 
 impl AlertEngine {
@@ -71,6 +83,28 @@ impl AlertEngine {
 
     pub fn on_trial_blacklisted(&mut self, version: String, reason: String) -> AlertEvent {
         AlertEvent::TrialBlacklisted { version, reason }
+    }
+
+    pub fn on_imap_ok(&mut self) -> Option<AlertEvent> {
+        self.imap_first_error_at = None;
+        if self.imap_alert_sent {
+            self.imap_alert_sent = false;
+            return Some(AlertEvent::ImapRecovered);
+        }
+        None
+    }
+
+    pub fn on_imap_error(&mut self, now_epoch: i64, err: String) -> Option<AlertEvent> {
+        let first = *self.imap_first_error_at.get_or_insert(now_epoch);
+        let failing_secs = (now_epoch - first).max(0);
+        if failing_secs >= IMAP_FAILURE_ALERT_SECS && !self.imap_alert_sent {
+            self.imap_alert_sent = true;
+            return Some(AlertEvent::ImapFailing {
+                failing_secs,
+                last_error: err,
+            });
+        }
+        None
     }
 
     pub fn tick(&mut self, now_epoch: i64) -> Option<AlertEvent> {

@@ -48,6 +48,15 @@ pub struct NewEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedSender {
+    pub id: i64,
+    pub pattern: String,
+    pub label: String,
+    pub added_by: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardMessage {
     pub id: i64,
     pub kind: String, // "family_note" | "email"
@@ -58,6 +67,7 @@ pub struct BoardMessage {
     pub received_at: i64,
     pub approved: bool,
     pub acked_at: Option<i64>,
+    pub external_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +79,8 @@ pub struct NewMessage {
     pub body: String,
     pub received_at: i64,
     pub approved: bool,
+    #[serde(default)]
+    pub external_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,7 +188,8 @@ impl Database {
                 body TEXT NOT NULL,
                 received_at INTEGER NOT NULL,
                 approved INTEGER NOT NULL DEFAULT 0,
-                acked_at INTEGER
+                acked_at INTEGER,
+                external_id TEXT UNIQUE
             );
 
             CREATE TABLE IF NOT EXISTS allowed_senders (
@@ -222,6 +235,20 @@ impl Database {
             INSERT OR IGNORE INTO tablet_telemetry (id) VALUES (1);
             "#,
         )?;
+
+        // Safe schema migration for existing DBs created before external_id was added
+        let has_ext_id: bool = conn
+            .prepare("PRAGMA table_info(messages)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|col| col == "external_id");
+        if !has_ext_id {
+            conn.execute("ALTER TABLE messages ADD COLUMN external_id TEXT", [])?;
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_external_id ON messages(external_id) WHERE external_id IS NOT NULL",
+                [],
+            )?;
+        }
 
         // Seed default Norwegian TV channels if table is empty
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM tv_channels", [], |r| r.get(0))?;
@@ -343,6 +370,28 @@ impl Database {
         Ok(rows > 0)
     }
 
+    pub fn list_all_events(&self) -> Result<Vec<ScheduleEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, starts_at, ends_at, notes, created_by, created_at
+             FROM events ORDER BY starts_at ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ScheduleEvent {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    starts_at: r.get(2)?,
+                    ends_at: r.get(3)?,
+                    notes: r.get(4)?,
+                    created_by: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn create_message(&self, input: &NewMessage) -> Result<BoardMessage> {
         if input.kind != "family_note" && input.kind != "email" {
             bail!("invalid message kind: {}", input.kind);
@@ -350,10 +399,16 @@ impl Database {
         if input.summary.trim().is_empty() {
             bail!("message summary is required");
         }
+        let ext = input
+            .external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO messages (kind, sender, subject, summary, body, received_at, approved)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO messages (kind, sender, subject, summary, body, received_at, approved, external_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 input.kind,
                 input.sender.trim(),
@@ -362,6 +417,7 @@ impl Database {
                 input.body.trim(),
                 input.received_at,
                 if input.approved { 1 } else { 0 },
+                ext,
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -375,7 +431,48 @@ impl Database {
             received_at: input.received_at,
             approved: input.approved,
             acked_at: None,
+            external_id: ext,
         })
+    }
+
+    /// Inserts an ingested email if its `external_id` has not already been seen.
+    /// Returns `Ok(Some(msg))` when newly inserted, `Ok(None)` when deduplicated.
+    pub fn ingest_email_if_new(&self, input: &NewMessage) -> Result<Option<BoardMessage>> {
+        let Some(ext) = input.external_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.create_message(input).map(Some);
+        };
+        let exists: bool = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT 1 FROM messages WHERE external_id = ?1 LIMIT 1",
+                params![ext],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false)
+        };
+        if exists {
+            return Ok(None);
+        }
+        self.create_message(input).map(Some)
+    }
+
+    pub fn update_message_summary(&self, id: i64, summary: &str) -> Result<bool> {
+        if summary.trim().is_empty() {
+            bail!("summary cannot be empty");
+        }
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE messages SET summary = ?1 WHERE id = ?2",
+            params![summary.trim(), id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn delete_message(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
+        Ok(rows > 0)
     }
 
     pub fn set_message_approved(&self, id: i64, approved: bool) -> Result<bool> {
@@ -387,11 +484,66 @@ impl Database {
         Ok(rows > 0)
     }
 
+    pub fn add_allowed_sender(&self, pattern: &str, label: &str, added_by: &str, now: i64) -> Result<AllowedSender> {
+        let normalized = normalize_sender_pattern(pattern)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO allowed_senders (pattern, label, added_by, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(pattern) DO UPDATE SET label = excluded.label",
+            params![normalized, label.trim(), added_by.trim(), now],
+        )?;
+        let row = conn.query_row(
+            "SELECT id, pattern, label, added_by, created_at FROM allowed_senders WHERE pattern = ?1",
+            params![normalized],
+            |r| {
+                Ok(AllowedSender {
+                    id: r.get(0)?,
+                    pattern: r.get(1)?,
+                    label: r.get(2)?,
+                    added_by: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            },
+        )?;
+        Ok(row)
+    }
+
+    pub fn delete_allowed_sender(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute("DELETE FROM allowed_senders WHERE id = ?1", params![id])?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_allowed_senders(&self) -> Result<Vec<AllowedSender>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, pattern, label, added_by, created_at FROM allowed_senders ORDER BY pattern ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AllowedSender {
+                    id: r.get(0)?,
+                    pattern: r.get(1)?,
+                    label: r.get(2)?,
+                    added_by: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn is_sender_allowed(&self, sender_email: &str) -> Result<bool> {
+        let patterns = self.list_allowed_senders()?;
+        Ok(patterns.iter().any(|p| sender_matches_pattern(sender_email, &p.pattern)))
+    }
+
     pub fn list_all_messages(&self) -> Result<Vec<BoardMessage>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, kind, sender, subject, summary, body, received_at, approved, acked_at
-             FROM messages ORDER BY received_at DESC, id DESC",
+            "SELECT id, kind, sender, subject, summary, body, received_at, approved, acked_at, external_id
+             FROM messages ORDER BY received_at DESC, id DESC LIMIT 100",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -405,6 +557,7 @@ impl Database {
                     received_at: r.get(6)?,
                     approved: r.get::<_, i64>(7)? != 0,
                     acked_at: r.get(8)?,
+                    external_id: r.get(9)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -482,7 +635,7 @@ impl Database {
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let mut msg_stmt = conn.prepare(
-            "SELECT id, kind, sender, subject, summary, body, received_at, approved, acked_at
+            "SELECT id, kind, sender, subject, summary, body, received_at, approved, acked_at, external_id
              FROM messages WHERE approved = 1 ORDER BY received_at DESC, id DESC LIMIT 20",
         )?;
         let messages = msg_stmt
@@ -497,6 +650,7 @@ impl Database {
                     received_at: r.get(6)?,
                     approved: r.get::<_, i64>(7)? != 0,
                     acked_at: r.get(8)?,
+                    external_id: r.get(9)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -688,6 +842,47 @@ impl Database {
     }
 }
 
+/// Normalizes an allowlist pattern (`user@domain.tld` or `@domain.tld`).
+pub fn normalize_sender_pattern(raw: &str) -> Result<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s.contains(char::is_whitespace) {
+        bail!("invalid sender pattern: {raw:?}");
+    }
+    if s.starts_with('@') {
+        let dom = &s[1..];
+        if dom.is_empty() || !dom.contains('.') || dom.contains('@') {
+            bail!("invalid domain allowlist pattern: {raw:?}");
+        }
+        return Ok(s);
+    }
+    if let Some((local, dom)) = s.split_once('@') {
+        if !local.is_empty() && dom.contains('.') && !dom.contains('@') {
+            return Ok(s);
+        }
+    }
+    bail!("pattern must be an email (name@domain.no) or domain (@domain.no): {raw:?}");
+}
+
+/// Strict anti-phishing sender allowlist matcher:
+/// - Exact address: `svein@example.com` matches ONLY `svein@example.com`.
+/// - Domain pattern: `@sas.no` matches `info@sas.no` and `info@fly.sas.no`,
+///   and STRICTLY rejects lookalike domains like `info@evil-sas.no` or `sas.no@scam.com`.
+pub fn sender_matches_pattern(sender_email: &str, pattern: &str) -> bool {
+    let email = sender_email.trim().to_ascii_lowercase();
+    let pat = pattern.trim().to_ascii_lowercase();
+    let Some((_, domain)) = email.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@') || domain.is_empty() {
+        return false;
+    }
+    if let Some(allowed_dom) = pat.strip_prefix('@') {
+        domain == allowed_dom || domain.ends_with(&format!(".{allowed_dom}"))
+    } else {
+        email == pat
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,6 +916,7 @@ mod tests {
                 body: "Klikk her".into(),
                 received_at: now,
                 approved: false,
+                external_id: None,
             })
             .unwrap();
 
@@ -733,6 +929,7 @@ mod tests {
                 body: "".into(),
                 received_at: now + 10,
                 approved: true,
+                external_id: None,
             })
             .unwrap();
 
@@ -799,6 +996,7 @@ mod tests {
                             body: "Innhold".into(),
                             received_at: now,
                             approved,
+                            external_id: None,
                         }).unwrap();
                     }
                     DbOp::AckSituation(idx) => {
@@ -825,5 +1023,29 @@ mod tests {
                 prop_assert_eq!(snap.content_hash.len(), 64);
             }
         }
+    }
+
+    #[test]
+    fn allowlist_strictly_rejects_lookalike_phishing_domains_and_dedups_emails() {
+        assert!(sender_matches_pattern("info@sas.no", "@sas.no"));
+        assert!(sender_matches_pattern("INFO@mail.sas.no", "@sas.no"));
+        assert!(!sender_matches_pattern("info@evil-sas.no", "@sas.no"));
+        assert!(!sender_matches_pattern("sas.no@scam.example", "@sas.no"));
+        assert!(sender_matches_pattern("SveinA@Gmail.com", "sveina@gmail.com"));
+        assert!(!sender_matches_pattern("other@gmail.com", "sveina@gmail.com"));
+
+        let db = Database::open_in_memory().unwrap();
+        let msg = NewMessage {
+            kind: "email".into(),
+            sender: "info@sas.no".into(),
+            subject: "Flybillett".into(),
+            summary: "Flybillett til Oslo".into(),
+            body: "Detaljer".into(),
+            received_at: 1_798_000_000,
+            approved: true,
+            external_id: Some("<msg-123@sas.no>".into()),
+        };
+        assert!(db.ingest_email_if_new(&msg).unwrap().is_some());
+        assert!(db.ingest_email_if_new(&msg).unwrap().is_none(), "duplicate Message-ID must be ignored");
     }
 }

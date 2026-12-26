@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast};
 
 use crate::alerts::{AlertEngine, AlertSink};
-use crate::db::{Database, FamilyContact, NewEvent, NewMessage, NewSituation};
+use crate::db::{AllowedSender, Database, FamilyContact, NewEvent, NewMessage, NewSituation, ScheduleEvent};
 use crate::diag::{DiagEntry, DiagLog};
+use crate::imap::{ImapConfig, poll_imap_once};
 use crate::tunnel::TunnelHub;
 use crate::tv::TvController;
 
@@ -71,6 +72,7 @@ pub struct AppState {
     pub tv: Arc<TvController>,
     pub tunnel: Arc<TunnelHub>,
     pub diag: Arc<DiagLog>,
+    pub imap: Option<ImapConfig>,
     pub alerts: Arc<Mutex<AlertEngine>>,
     pub alert_sink: Arc<dyn AlertSink>,
     pub tablet_token: String,
@@ -95,7 +97,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/family/events", post(family_create_event))
         .route("/api/family/events/{id}", delete(family_delete_event))
         .route("/api/family/messages", post(family_create_message))
+        .route("/api/family/messages/{id}", delete(family_delete_message))
         .route("/api/family/messages/{id}/approve", post(family_approve_message))
+        .route("/api/family/messages/{id}/summary", post(family_update_message_summary))
+        .route("/api/family/allowed-senders", post(family_add_allowed_sender))
+        .route("/api/family/allowed-senders/{id}", delete(family_delete_allowed_sender))
+        .route("/api/family/imap/poll", post(family_poll_imap_now))
         .route("/api/family/screenshot", get(family_get_screenshot))
         .route("/api/family/tablet/command", post(family_tablet_command))
         .route("/api/family/tv/tune/{channel}", post(family_tv_tune))
@@ -417,7 +424,10 @@ async fn tablet_tv_status(
 struct FamilyOverview {
     board: crate::db::BoardSnapshot,
     all_situations: Vec<crate::db::Situation>,
+    all_events: Vec<ScheduleEvent>,
     all_messages: Vec<crate::db::BoardMessage>,
+    allowed_senders: Vec<AllowedSender>,
+    imap_configured: bool,
     telemetry: crate::db::TabletTelemetry,
     tv_status: crate::tv::TvStatus,
 }
@@ -432,9 +442,17 @@ async fn family_overview(State(state): State<Arc<AppState>>) -> Result<Json<Fami
         .db
         .list_all_situations()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let all_events = state
+        .db
+        .list_all_events()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let all_messages = state
         .db
         .list_all_messages()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let allowed_senders = state
+        .db
+        .list_allowed_senders()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let telemetry = state
         .db
@@ -445,7 +463,10 @@ async fn family_overview(State(state): State<Arc<AppState>>) -> Result<Json<Fami
     Ok(Json(FamilyOverview {
         board,
         all_situations,
+        all_events,
         all_messages,
+        allowed_senders,
+        imap_configured: state.imap.is_some(),
         telemetry,
         tv_status,
     }))
@@ -581,6 +602,114 @@ async fn family_approve_message(
     }
 }
 
+#[derive(Deserialize)]
+struct SummaryReq {
+    summary: String,
+}
+
+async fn family_update_message_summary(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SummaryReq>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let ok = state
+        .db
+        .update_message_summary(id, &req.summary)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if ok {
+        state.notify_tablet(ServerToTabletMsg::SyncNow);
+        Ok(StatusCode::OK)
+    } else {
+        Err((StatusCode::NOT_FOUND, "not found".into()))
+    }
+}
+
+async fn family_delete_message(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+) -> Result<StatusCode, StatusCode> {
+    let ok = state
+        .db
+        .delete_message(id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if ok {
+        state.notify_tablet(ServerToTabletMsg::SyncNow);
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+#[derive(Deserialize)]
+struct AllowedSenderReq {
+    pattern: String,
+    #[serde(default)]
+    label: String,
+}
+
+async fn family_add_allowed_sender(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AllowedSenderReq>,
+) -> Result<Json<AllowedSender>, (StatusCode, String)> {
+    let now = Utc::now().timestamp();
+    let row = state
+        .db
+        .add_allowed_sender(&req.pattern, &req.label, &family_user(&headers), now)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(row))
+}
+
+async fn family_delete_allowed_sender(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+) -> Result<StatusCode, StatusCode> {
+    let ok = state
+        .db
+        .delete_allowed_sender(id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if ok { Ok(StatusCode::NO_CONTENT) } else { Err(StatusCode::NOT_FOUND) }
+}
+
+async fn family_poll_imap_now(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let Some(cfg) = state.imap.as_ref() else {
+        return Err((StatusCode::BAD_REQUEST, "IMAP er ikke konfigurert i dadboard.env ennå".into()));
+    };
+    match poll_imap_once(cfg, &state.db).await {
+        Ok(sum) => {
+            state.diag.push(
+                "imap",
+                format!(
+                    "manual poll ok: fetched={}, new={} (auto_approved={}, queued={})",
+                    sum.fetched, sum.inserted, sum.auto_approved, sum.queued
+                ),
+            );
+            if sum.auto_approved > 0 {
+                state.notify_tablet(ServerToTabletMsg::SyncNow);
+            }
+            let recovered = {
+                let mut eng = state.alerts.lock().await;
+                eng.on_imap_ok()
+            };
+            if let Some(ev) = recovered {
+                let _ = state.alert_sink.send(&ev).await;
+            }
+            Ok(Json(serde_json::json!({
+                "fetched": sum.fetched,
+                "inserted": sum.inserted,
+                "auto_approved": sum.auto_approved,
+                "queued": sum.queued,
+            })))
+        }
+        Err(err) => {
+            state.diag.push("imap", format!("manual poll FAILED: {err}"));
+            Err((StatusCode::BAD_GATEWAY, err.to_string()))
+        }
+    }
+}
+
 async fn family_get_screenshot(State(state): State<Arc<AppState>>) -> Result<Response, StatusCode> {
     let Some((_, bytes)) = state
         .db
@@ -712,6 +841,7 @@ mod tests {
             tv,
             tunnel,
             diag: Arc::new(DiagLog::new()),
+            imap: None,
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
             alert_sink: sink.clone(),
             tablet_token: "super-secret-tablet-token".into(),

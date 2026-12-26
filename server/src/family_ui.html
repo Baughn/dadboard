@@ -78,12 +78,38 @@
     </section>
 
     <section class="card">
+      <h2>I dag &amp; Uken (Avtaler)</h2>
+      <div id="events-list"></div>
+      <form onsubmit="addEvent(event)">
+        <label>Avtale<input name="title" placeholder="Fly til Oslo / Legetime" required /></label>
+        <label>Dato og klokkeslett<input name="starts" type="datetime-local" required /></label>
+        <label>Notat (valgfritt)<input name="notes" placeholder="Hentes på Gardermoen" /></label>
+        <button type="submit">Legg til avtale</button>
+      </form>
+    </section>
+
+    <section class="card">
       <h2>Hilsen fra familien &amp; e-postkø</h2>
+      <div class="row" style="margin-bottom: 10px;">
+        <span id="imap-status" class="pill">Gmail IMAP: sjekker…</span>
+        <button class="secondary" style="margin-top:0" onclick="pollImapNow()">Sjekk Gmail nå</button>
+      </div>
       <div id="messages-list"></div>
       <form onsubmit="addNote(event)">
         <label>Avsender<input name="sender" placeholder="Svein" required /></label>
         <label>Kort melding til tavlen<textarea name="summary" rows="2" placeholder="Ringer deg kl. 19 — Svein" required></textarea></label>
         <button type="submit">Send til tavlen</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Tillatte e-postavsendere (anti-svindel)</h2>
+      <div class="meta" style="margin-bottom: 8px;">E-poster fra disse vises automatisk på tavlen. Alle andre havner i «Til godkjenning» over.</div>
+      <div id="allowlist-list"></div>
+      <form onsubmit="addAllowedSender(event)">
+        <label>Adresse eller domene<input name="pattern" placeholder="sveina@gmail.com eller @sas.no" required /></label>
+        <label>Navn / merkelapp (valgfritt)<input name="label" placeholder="Svein / SAS / Helsenorge" /></label>
+        <button type="submit">Legg til tillatt avsender</button>
       </form>
     </section>
   </div>
@@ -115,14 +141,42 @@
         </div>
       `).join("") || '<div class="meta">Ingen saker</div>';
 
-      document.getElementById("messages-list").innerHTML = data.all_messages.map(m => `
+      document.getElementById("events-list").innerHTML = (data.all_events || []).map(ev => `
+        <div class="item">
+          <strong>${escapeHtml(ev.title)}</strong>
+          <div class="meta">${fmtTime(ev.starts_at)}${ev.notes ? " · " + escapeHtml(ev.notes) : ""}</div>
+          <button class="secondary" onclick="delEvent(${ev.id})">Slett</button>
+        </div>
+      `).join("") || '<div class="meta">Ingen avtaler ennå</div>';
+
+      const imapEl = document.getElementById("imap-status");
+      imapEl.textContent = data.imap_configured ? "Gmail IMAP: Aktiv" : "Gmail IMAP: Ikke konfigurert";
+      imapEl.className = "pill " + (data.imap_configured ? "ok" : "warn");
+
+      document.getElementById("messages-list").innerHTML = data.all_messages.map(m => {
+        const emailMatch = (m.sender || "").match(/<([^>]+)>/);
+        const rawEmail = emailMatch ? emailMatch[1] : (m.sender || "");
+        const canAllow = m.kind === "email" && rawEmail.includes("@");
+        return `
         <div class="item">
           <strong>${escapeHtml(m.sender)}</strong> (${m.kind}) ${m.approved ? '<span class="pill ok">Vises</span>' : '<span class="pill warn">Til godkjenning</span>'}
           <div>${escapeHtml(m.summary)}</div>
           <div class="meta">${fmtTime(m.received_at)} ${m.acked_at ? "· ✓ Sett" : ""}</div>
-          <button class="secondary" onclick="toggleApprove(${m.id}, ${!m.approved})">${m.approved ? "Skjul" : "Godkjenn til tavlen"}</button>
+          <div class="row">
+            <button class="secondary" onclick="toggleApprove(${m.id}, ${!m.approved})">${m.approved ? "Skjul" : "Godkjenn til tavlen"}</button>
+            <button class="secondary" onclick="editSummary(${m.id}, ${JSON.stringify(m.summary)})">Rediger tekst</button>
+            ${canAllow ? `<button class="secondary" onclick="approveAndAllow(${m.id}, ${JSON.stringify(rawEmail)})">Tillat avsender</button>` : ""}
+            <button class="secondary" onclick="delMessage(${m.id})">Slett</button>
+          </div>
+        </div>`;
+      }).join("") || '<div class="meta">Ingen meldinger</div>';
+
+      document.getElementById("allowlist-list").innerHTML = (data.allowed_senders || []).map(a => `
+        <div class="item">
+          <strong>${escapeHtml(a.pattern)}</strong> ${a.label ? "— " + escapeHtml(a.label) : ""}
+          <button class="secondary" onclick="delAllowedSender(${a.id})">Fjern</button>
         </div>
-      `).join("") || '<div class="meta">Ingen meldinger</div>';
+      `).join("") || '<div class="meta">Ingen tillatte avsendere ennå (alt går til manuell godkjenning)</div>';
     }
 
     function escapeHtml(s) {
@@ -150,6 +204,80 @@
     async function delSituation(id) {
       await fetch("/api/family/situations/" + id, { method: "DELETE" });
       load();
+    }
+
+    async function addEvent(ev) {
+      ev.preventDefault();
+      const f = ev.target;
+      const starts_at = Math.floor(new Date(f.starts.value).getTime() / 1000);
+      await fetch("/api/family/events", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          title: f.title.value,
+          starts_at,
+          ends_at: null,
+          notes: f.notes.value || ""
+        })
+      });
+      f.reset();
+      load();
+    }
+
+    async function delEvent(id) {
+      await fetch("/api/family/events/" + id, { method: "DELETE" });
+      load();
+    }
+
+    async function editSummary(id, current) {
+      const next = prompt("Rediger kort tekst til tavlen:", current);
+      if (!next || !next.trim()) return;
+      await fetch("/api/family/messages/" + id + "/summary", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ summary: next.trim() })
+      });
+      load();
+    }
+
+    async function delMessage(id) {
+      await fetch("/api/family/messages/" + id, { method: "DELETE" });
+      load();
+    }
+
+    async function approveAndAllow(id, email) {
+      await fetch("/api/family/allowed-senders", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ pattern: email, label: email })
+      });
+      await toggleApprove(id, true);
+    }
+
+    async function addAllowedSender(ev) {
+      ev.preventDefault();
+      const f = ev.target;
+      const res = await fetch("/api/family/allowed-senders", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ pattern: f.pattern.value, label: f.label.value || "" })
+      });
+      if (!res.ok) alert(await res.text());
+      f.reset();
+      load();
+    }
+
+    async function delAllowedSender(id) {
+      await fetch("/api/family/allowed-senders/" + id, { method: "DELETE" });
+      load();
+    }
+
+    async function pollImapNow() {
+      const res = await fetch("/api/family/imap/poll", { method: "POST" });
+      if (!res.ok) {
+        alert("IMAP: " + await res.text());
+      }
+      load(); loadDiag();
     }
 
     async function addNote(ev) {

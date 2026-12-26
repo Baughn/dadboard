@@ -16,6 +16,7 @@ use dadboard_server::bundle::{
 use dadboard_server::db::{Database, FamilyContact, StoredBundle};
 use dadboard_server::diag::DiagLog;
 use dadboard_server::http::{AppState, ServerToTabletMsg, build_router};
+use dadboard_server::imap::{ImapConfig, poll_imap_once};
 use dadboard_server::tunnel::TunnelHub;
 use dadboard_server::tv::{AdbTransport, CliAdbTransport, DisabledAdbTransport, TvController};
 
@@ -178,18 +179,72 @@ async fn cmd_serve() -> Result<()> {
     let family_contacts = parse_contacts(
         &std::env::var("DADBOARD_FAMILY_CONTACTS").unwrap_or_default(),
     );
+    let imap_cfg = ImapConfig::from_env();
+    let diag = Arc::new(DiagLog::new());
 
     let state = Arc::new(AppState {
-        db,
+        db: db.clone(),
         tv,
         tunnel,
-        diag: Arc::new(DiagLog::new()),
+        diag: diag.clone(),
+        imap: imap_cfg.clone(),
         alerts: alerts.clone(),
         alert_sink: alert_sink.clone(),
         tablet_token,
         family_contacts,
-        ws_tx,
+        ws_tx: ws_tx.clone(),
     });
+
+    // Background read-only Gmail IMAP poller (every 3 min; 2h dead-man alert on failure)
+    if let Some(cfg) = imap_cfg {
+        tracing::info!(host = %cfg.host, user = %cfg.user, "Gmail IMAP poller enabled (read-only EXAMINE)");
+        let db_imap = db.clone();
+        let diag_imap = diag.clone();
+        let alerts_imap = alerts.clone();
+        let sink_imap = alert_sink.clone();
+        let ws_imap = ws_tx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(180));
+            loop {
+                interval.tick().await;
+                let now = Utc::now().timestamp();
+                match poll_imap_once(&cfg, &db_imap).await {
+                    Ok(sum) => {
+                        if sum.inserted > 0 {
+                            diag_imap.push(
+                                "imap",
+                                format!(
+                                    "poll ok: fetched={}, new={} (auto_approved={}, queued={})",
+                                    sum.fetched, sum.inserted, sum.auto_approved, sum.queued
+                                ),
+                            );
+                        }
+                        if sum.auto_approved > 0 {
+                            let _ = ws_imap.send(ServerToTabletMsg::SyncNow);
+                        }
+                        let recovered = {
+                            let mut eng = alerts_imap.lock().await;
+                            eng.on_imap_ok()
+                        };
+                        if let Some(ev) = recovered {
+                            let _ = sink_imap.send(&ev).await;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "IMAP poll failed");
+                        diag_imap.push("imap", format!("poll FAILED: {err}"));
+                        let alert = {
+                            let mut eng = alerts_imap.lock().await;
+                            eng.on_imap_error(now, err.to_string())
+                        };
+                        if let Some(ev) = alert {
+                            let _ = sink_imap.send(&ev).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // Background dead-man heartbeat watchdog (ticks every 15s)
     tokio::spawn(async move {
