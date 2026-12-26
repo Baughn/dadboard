@@ -63,6 +63,12 @@ in
       description = "Semicolon-separated Name=Phone list shown on the board (e.g. 'Svein=+353 ...;Søster=+47 ...').";
     };
 
+    agentTriggerDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional agent-bridge triggers spool directory (e.g. /var/lib/agent-bridge/dadboard/triggers) for waking Fixer on new Gmail IMAP arrivals.";
+    };
+
     cloudflareTunnel = {
       enable = lib.mkEnableOption "Dashboard-managed Cloudflare Tunnel daemon (reads TUNNEL_TOKEN from tokenEnvFile)";
       tokenEnvFile = lib.mkOption {
@@ -90,23 +96,8 @@ in
       wantedBy = [ "multi-user.target" ];
       path = [ pkgs.android-tools pkgs.sqlite ];
 
-      preStart = ''
-        ${lib.optionalString (cfg.adbPrivateKeyFile != null) ''
-          mkdir -p /var/lib/dadboard/adb-home/.android
-          install -m 0600 ${lib.escapeShellArg cfg.adbPrivateKeyFile} /var/lib/dadboard/adb-home/.android/adbkey
-          ${lib.optionalString (cfg.adbPublicKeyFile != null) ''
-            install -m 0644 ${lib.escapeShellArg cfg.adbPublicKeyFile} /var/lib/dadboard/adb-home/.android/adbkey.pub
-          ''}
-        ''}
-        ${lib.optionalString (cfg.bundleSigningKeyFile != null && cfg.webAppDir != null) ''
-          ${cfg.package}/bin/dadboard-server sync-bundle \
-            ${lib.escapeShellArg cfg.webAppDir} \
-            ${lib.escapeShellArg cfg.bundleSigningKeyFile} \
-            /var/lib/dadboard/dadboard.sqlite \
-            1
-        ''}
-      '';
-
+      # Run preStart as root (+) so dadboard.env and dadboard-bundle-signing-key.pem
+      # remain root:root 0400 (unreadable by the Fixer AI agent running as user `dadboard`).
       serviceConfig = {
         Type = "simple";
         User = "dadboard";
@@ -121,7 +112,26 @@ in
           "DADBOARD_ADB_HOME=/var/lib/dadboard/adb-home"
           "DADBOARD_FAMILY_CONTACTS=${cfg.familyContacts}"
           "RUST_LOG=info,dadboard_server=info"
-        ];
+        ] ++ lib.optional (cfg.agentTriggerDir != null) "DADBOARD_AGENT_TRIGGER_DIR=${cfg.agentTriggerDir}";
+        ExecStartPre = "+" + (pkgs.writeShellScript "dadboard-prestart" ''
+          set -euo pipefail
+          install -d -m 0750 -o dadboard -g dadboard /var/lib/dadboard
+          ${lib.optionalString (cfg.adbPrivateKeyFile != null) ''
+            install -d -m 0700 -o dadboard -g dadboard /var/lib/dadboard/adb-home /var/lib/dadboard/adb-home/.android
+            install -m 0600 -o dadboard -g dadboard ${lib.escapeShellArg cfg.adbPrivateKeyFile} /var/lib/dadboard/adb-home/.android/adbkey
+            ${lib.optionalString (cfg.adbPublicKeyFile != null) ''
+              install -m 0644 -o dadboard -g dadboard ${lib.escapeShellArg cfg.adbPublicKeyFile} /var/lib/dadboard/adb-home/.android/adbkey.pub
+            ''}
+          ''}
+          ${lib.optionalString (cfg.bundleSigningKeyFile != null && cfg.webAppDir != null) ''
+            ${cfg.package}/bin/dadboard-server sync-bundle \
+              ${lib.escapeShellArg cfg.webAppDir} \
+              ${lib.escapeShellArg cfg.bundleSigningKeyFile} \
+              /var/lib/dadboard/dadboard.sqlite \
+              1
+            chown dadboard:dadboard /var/lib/dadboard/dadboard.sqlite*
+          ''}
+        '');
         ExecStart = "${cfg.package}/bin/dadboard-server serve";
         Restart = "on-failure";
         RestartSec = "5s";
@@ -135,6 +145,8 @@ in
         RestrictSUIDSGID = true;
         LockPersonality = true;
         NoNewPrivileges = true;
+      } // lib.optionalAttrs (cfg.agentTriggerDir != null) {
+        ReadWritePaths = [ cfg.agentTriggerDir ];
       };
     };
 

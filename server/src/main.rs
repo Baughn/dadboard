@@ -198,6 +198,10 @@ async fn cmd_serve() -> Result<()> {
     // Background read-only Gmail IMAP poller (every 3 min; 2h dead-man alert on failure)
     if let Some(cfg) = imap_cfg {
         tracing::info!(host = %cfg.host, user = %cfg.user, "Gmail IMAP poller enabled (read-only EXAMINE)");
+        let trigger_dir = std::env::var("DADBOARD_AGENT_TRIGGER_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
         let db_imap = db.clone();
         let diag_imap = diag.clone();
         let alerts_imap = alerts.clone();
@@ -218,6 +222,15 @@ async fn cmd_serve() -> Result<()> {
                                     sum.fetched, sum.inserted, sum.auto_approved, sum.queued
                                 ),
                             );
+                            if let Some(dir) = &trigger_dir {
+                                let note = format!(
+                                    "{} new email(s) arrived ({} queued for AI triage, {} auto-approved). Inspect /api/family/overview.",
+                                    sum.inserted, sum.queued, sum.auto_approved
+                                );
+                                if let Err(err) = write_agent_trigger(dir, "new-emails", &note) {
+                                    tracing::warn!(error = %err, "Failed writing agent trigger");
+                                }
+                            }
                         }
                         if sum.auto_approved > 0 {
                             let _ = ws_imap.send(ServerToTabletMsg::SyncNow);
@@ -268,6 +281,21 @@ async fn cmd_serve() -> Result<()> {
     tracing::info!(%bind, db = %db_path.display(), "Dadboard server listening");
     let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn write_agent_trigger(dir: &std::path::Path, source: &str, note: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let payload = serde_json::json!({
+        "source": source,
+        "note": note,
+    })
+    .to_string();
+    let ts = Utc::now().timestamp_millis();
+    let tmp = dir.join(format!("{source}-{ts}.json.tmp"));
+    let final_path = dir.join(format!("{source}-{ts}.json"));
+    std::fs::write(&tmp, payload)?;
+    std::fs::rename(&tmp, &final_path)?;
     Ok(())
 }
 
