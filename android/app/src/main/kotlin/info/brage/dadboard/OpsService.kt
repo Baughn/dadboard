@@ -25,6 +25,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Isolated `:ops` process service (android:process=":ops").
@@ -34,6 +35,9 @@ import java.util.concurrent.TimeUnit
  */
 class OpsService : Service() {
     private val io = Executors.newCachedThreadPool()
+    private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    private val wsConnected = AtomicBoolean(false)
+    private val reconnectScheduled = AtomicBoolean(false)
     private val client = OkHttpClient.Builder()
         .pingInterval(25, TimeUnit.SECONDS)
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -119,12 +123,28 @@ class OpsService : Service() {
             syncBoardNow()
             checkAndStageBundle()
         }
+        // Safety-net watchdog: guarantees reconnect after any clean close/network drop,
+        // plus periodic HTTPS poll fallback for board sync & signed OTA bundles.
+        scheduler.scheduleAtFixedRate({
+            if (!wsConnected.get()) {
+                connectWs()
+            }
+        }, 60, 60, TimeUnit.SECONDS)
+        scheduler.scheduleAtFixedRate({
+            io.execute {
+                syncBoardNow()
+                checkAndStageBundle()
+            }
+        }, 5, 5, TimeUnit.MINUTES)
     }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
         unregisterReceiver(uiReceiver)
+        scheduler.shutdownNow()
         tcpForwarder.closeAll()
         ws?.close(1000, "shutdown")
         io.shutdownNow()
@@ -148,7 +168,19 @@ class OpsService : Service() {
             .url(BuildConfig.SERVER_BASE_URL.trimEnd('/') + path)
             .header("Authorization", "Bearer ${BuildConfig.TABLET_TOKEN}")
 
+    private fun scheduleReconnect() {
+        if (reconnectScheduled.compareAndSet(false, true)) {
+            scheduler.schedule({
+                reconnectScheduled.set(false)
+                if (!wsConnected.get()) {
+                    connectWs()
+                }
+            }, 5, TimeUnit.SECONDS)
+        }
+    }
+
     private fun connectWs() {
+        ws?.cancel()
         val wsUrl = BuildConfig.SERVER_BASE_URL.trimEnd('/')
             .replaceFirst("https://", "wss://")
             .replaceFirst("http://", "ws://") + "/api/tablet/ws"
@@ -159,9 +191,14 @@ class OpsService : Service() {
 
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                wsConnected.set(true)
+                reconnectScheduled.set(false)
                 sendToUi("online_state", "online", true)
                 sendHeartbeatOverWs()
-                io.execute { syncBoardNow() }
+                io.execute {
+                    syncBoardNow()
+                    checkAndStageBundle()
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -189,13 +226,24 @@ class OpsService : Service() {
                 } catch (_: Throwable) {}
             }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                wsConnected.set(false)
+                tcpForwarder.closeAll()
+                webSocket.close(1000, null)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                wsConnected.set(false)
                 tcpForwarder.closeAll()
                 sendToUi("online_state", "online", false)
-                io.execute {
-                    Thread.sleep(5000)
-                    connectWs()
-                }
+                scheduleReconnect()
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                wsConnected.set(false)
+                tcpForwarder.closeAll()
+                sendToUi("online_state", "online", false)
+                scheduleReconnect()
             }
         })
     }

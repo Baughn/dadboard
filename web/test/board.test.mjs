@@ -146,6 +146,7 @@ test("two-phase JSON commit and per-quadrant error boundary in simulated DOM", (
   vm.runInNewContext(fs.readFileSync(path.join(rootDir, "app", "app.js"), "utf8"), ctx);
 
   assert.equal(readyVersion, "v9");
+  assert.match(elements.get("sync-pill").textContent, /· v9$/);
 
   // 1. Valid snapshot -> ackDataRender MUST fire
   const valid = {

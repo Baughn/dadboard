@@ -88,10 +88,10 @@
     var pill = document.getElementById("sync-pill");
     var syncTime = Core.formatClock(new Date(state.lastSyncMs));
     if (state.online) {
-      pill.textContent = "Oppdatert kl. " + syncTime;
+      pill.textContent = "Oppdatert kl. " + syncTime + " · " + BUNDLE_VERSION;
       pill.classList.remove("offline");
     } else {
-      pill.textContent = "Sist oppdatert kl. " + syncTime + " · Venter på nett";
+      pill.textContent = "Sist oppdatert kl. " + syncTime + " · Venter på nett · " + BUNDLE_VERSION;
       pill.classList.add("offline");
     }
 

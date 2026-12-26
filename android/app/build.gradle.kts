@@ -11,8 +11,8 @@ android {
         applicationId = "info.brage.dadboard"
         minSdk = 31
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
 
         // Overridden at release build time via -PDADBOARD_* Gradle properties
         buildConfigField("String", "SERVER_BASE_URL", "\"${project.findProperty("DADBOARD_SERVER_URL") ?: "https://dad.brage.info"}\"")
