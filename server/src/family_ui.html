@@ -115,6 +115,8 @@
   </div>
 
   <script>
+    let messagesById = new Map();
+
     function fmtTime(epoch) {
       if (!epoch) return "—";
       return new Date(epoch * 1000).toLocaleString("nb-NO");
@@ -125,10 +127,10 @@
       const data = await res.json();
       const t = data.telemetry;
       document.getElementById("status-bar").innerHTML = `
-        <span class="pill">Versjon: ${t.active_version || "—"} (${t.mode || "—"})</span>
-        <span class="pill">Sist kontakt: ${fmtTime(t.last_heartbeat_at)}</span>
-        <span class="pill">Sist brukt av pappa: ${fmtTime(t.last_tap_at)}</span>
-        <span class="pill">Batteri: ${t.battery_pct ?? "—"}%</span>
+        <span class="pill">Versjon: ${escapeHtml(t.active_version || "—")} (${escapeHtml(t.mode || "—")})</span>
+        <span class="pill">Sist kontakt: ${escapeHtml(fmtTime(t.last_heartbeat_at))}</span>
+        <span class="pill">Sist brukt av pappa: ${escapeHtml(fmtTime(t.last_tap_at))}</span>
+        <span class="pill">Batteri: ${escapeHtml(t.battery_pct ?? "—")}%</span>
       `;
       document.getElementById("tv-status").textContent = "TV-status: " + JSON.stringify(data.tv_status);
 
@@ -136,16 +138,16 @@
         <div class="item">
           <strong>${escapeHtml(s.title)}</strong> — <span class="pill ok">${escapeHtml(s.status_badge)}</span>
           <div>${escapeHtml(s.reassurance)}</div>
-          <div class="meta">Utløper: ${fmtTime(s.expires_at)} · ${s.acked_at ? "✓ Pappa har sett (" + fmtTime(s.acked_at) + ")" : "Ikke kvittert ennå"}</div>
-          <button class="secondary" onclick="delSituation(${s.id})">Slett</button>
+          <div class="meta">Utløper: ${escapeHtml(fmtTime(s.expires_at))} · ${s.acked_at ? "✓ Pappa har sett (" + escapeHtml(fmtTime(s.acked_at)) + ")" : "Ikke kvittert ennå"}</div>
+          <button class="secondary" onclick="delSituation(${Number(s.id)})">Slett</button>
         </div>
       `).join("") || '<div class="meta">Ingen saker</div>';
 
       document.getElementById("events-list").innerHTML = (data.all_events || []).map(ev => `
         <div class="item">
           <strong>${escapeHtml(ev.title)}</strong>
-          <div class="meta">${fmtTime(ev.starts_at)}${ev.notes ? " · " + escapeHtml(ev.notes) : ""}</div>
-          <button class="secondary" onclick="delEvent(${ev.id})">Slett</button>
+          <div class="meta">${escapeHtml(fmtTime(ev.starts_at))}${ev.notes ? " · " + escapeHtml(ev.notes) : ""}</div>
+          <button class="secondary" onclick="delEvent(${Number(ev.id)})">Slett</button>
         </div>
       `).join("") || '<div class="meta">Ingen avtaler ennå</div>';
 
@@ -153,20 +155,23 @@
       imapEl.textContent = data.imap_configured ? "Gmail IMAP: Aktiv" : "Gmail IMAP: Ikke konfigurert";
       imapEl.className = "pill " + (data.imap_configured ? "ok" : "warn");
 
+      messagesById = new Map();
       document.getElementById("messages-list").innerHTML = data.all_messages.map(m => {
-        const emailMatch = (m.sender || "").match(/<([^>]+)>/);
+        const id = Number(m.id);
+        const emailMatch = (m.sender || "").match(/<([^<>]+)>$/);
         const rawEmail = emailMatch ? emailMatch[1] : (m.sender || "");
         const canAllow = m.kind === "email" && rawEmail.includes("@");
+        messagesById.set(id, { summary: m.summary || "", rawEmail });
         return `
         <div class="item">
-          <strong>${escapeHtml(m.sender)}</strong> (${m.kind}) ${m.approved ? '<span class="pill ok">Vises</span>' : '<span class="pill warn">Til godkjenning</span>'}
+          <strong>${escapeHtml(m.sender)}</strong> (${escapeHtml(m.kind)}) ${m.approved ? '<span class="pill ok">Vises</span>' : '<span class="pill warn">Til godkjenning</span>'}
           <div>${escapeHtml(m.summary)}</div>
-          <div class="meta">${fmtTime(m.received_at)} ${m.acked_at ? "· ✓ Sett" : ""}</div>
+          <div class="meta">${escapeHtml(fmtTime(m.received_at))} ${m.acked_at ? "· ✓ Sett" : ""}</div>
           <div class="row">
-            <button class="secondary" onclick="toggleApprove(${m.id}, ${!m.approved})">${m.approved ? "Skjul" : "Godkjenn til tavlen"}</button>
-            <button class="secondary" onclick="editSummary(${m.id}, ${JSON.stringify(m.summary)})">Rediger tekst</button>
-            ${canAllow ? `<button class="secondary" onclick="approveAndAllow(${m.id}, ${JSON.stringify(rawEmail)})">Tillat avsender</button>` : ""}
-            <button class="secondary" onclick="delMessage(${m.id})">Slett</button>
+            <button class="secondary" onclick="toggleApprove(${id}, ${!m.approved})">${m.approved ? "Skjul" : "Godkjenn til tavlen"}</button>
+            <button class="secondary" onclick="editSummary(${id})">Rediger tekst</button>
+            ${canAllow ? `<button class="secondary" onclick="approveAndAllow(${id})">Tillat avsender</button>` : ""}
+            <button class="secondary" onclick="delMessage(${id})">Slett</button>
           </div>
         </div>`;
       }).join("") || '<div class="meta">Ingen meldinger</div>';
@@ -174,7 +179,7 @@
       document.getElementById("allowlist-list").innerHTML = (data.allowed_senders || []).map(a => `
         <div class="item">
           <strong>${escapeHtml(a.pattern)}</strong> ${a.label ? "— " + escapeHtml(a.label) : ""}
-          <button class="secondary" onclick="delAllowedSender(${a.id})">Fjern</button>
+          <button class="secondary" onclick="delAllowedSender(${Number(a.id)})">Fjern</button>
         </div>
       `).join("") || '<div class="meta">Ingen tillatte avsendere ennå (alt går til manuell godkjenning)</div>';
     }
@@ -229,7 +234,9 @@
       load();
     }
 
-    async function editSummary(id, current) {
+    async function editSummary(id) {
+      const item = messagesById.get(Number(id));
+      const current = item ? item.summary : "";
       const next = prompt("Rediger kort tekst til tavlen:", current);
       if (!next || !next.trim()) return;
       await fetch("/api/family/messages/" + id + "/summary", {
@@ -245,11 +252,13 @@
       load();
     }
 
-    async function approveAndAllow(id, email) {
+    async function approveAndAllow(id) {
+      const item = messagesById.get(Number(id));
+      if (!item || !item.rawEmail) return;
       await fetch("/api/family/allowed-senders", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ pattern: email, label: email })
+        body: JSON.stringify({ pattern: item.rawEmail, label: item.rawEmail })
       });
       await toggleApprove(id, true);
     }
@@ -331,7 +340,7 @@
       document.getElementById("diag-summary").innerHTML = `
         <span class="pill ${d.tablet_ws_connected ? 'ok' : 'warn'}">WS: ${d.tablet_ws_connected ? 'Tilkoblet' : 'Frakoblet'}</span>
         <span class="pill">Altibox IP: ${escapeHtml(d.last_resolved_altibox_ip || 'ikke oppkoblet ennå')}</span>
-        <span class="pill">Siste bundle: ${escapeHtml(d.latest_bundle_version || '—')} (seq ${d.latest_bundle_seq ?? '—'})</span>
+        <span class="pill">Siste bundle: ${escapeHtml(d.latest_bundle_version || '—')} (seq ${escapeHtml(d.latest_bundle_seq ?? '—')})</span>
       `;
       document.getElementById("diag-log").textContent = (d.entries || [])
         .map(e => `${new Date(e.ts * 1000).toLocaleTimeString("nb-NO")} [${e.category}] ${e.message}`)

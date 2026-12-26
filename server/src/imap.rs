@@ -24,7 +24,7 @@ const SNIPPET_MAX_CHARS: usize = 200;
 const MAX_MIME_DEPTH: usize = 8;
 
 const HEADER_FIELDS_FETCH: &str =
-    "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]";
+    "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING AUTHENTICATION-RESULTS)]";
 
 #[derive(Debug, Clone)]
 pub struct ImapConfig {
@@ -76,6 +76,11 @@ pub struct ParsedEmail {
     pub snippet: String,
     pub body: String,
     pub received_at: i64,
+    /// Topmost `Authentication-Results` header (added by the receiving MTA), if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_results: Option<String>,
+    /// True if the message had multiple `From:` headers or a malformed/ambiguous `From:` header.
+    pub from_ambiguous: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -142,8 +147,22 @@ pub async fn poll_imap_once(cfg: &ImapConfig, db: &Database) -> Result<PollSumma
         ..Default::default()
     };
 
+    let expected_authserv = expected_authserv_id(&cfg.host);
     for mail in new_emails {
-        let allowed = db.is_sender_allowed(&mail.from_email)?;
+        let sender_in_allowlist = !mail.from_ambiguous && db.is_sender_allowed(&mail.from_email)?;
+        let authenticated = sender_in_allowlist
+            && is_sender_authenticated(
+                mail.auth_results.as_deref(),
+                &mail.from_email,
+                expected_authserv,
+            );
+        if sender_in_allowlist && !authenticated {
+            tracing::warn!(
+                from = %mail.from_email,
+                "Allowlisted sender failed Authentication-Results check; queuing for manual approval"
+            );
+        }
+        let allowed = authenticated;
         let sender_display = if mail.from_name.is_empty() {
             mail.from_email.clone()
         } else {
@@ -840,27 +859,40 @@ pub fn parse_header_and_body_bytes(
 
     let mut message_id = String::new();
     let mut from_raw = String::new();
+    let mut from_count: usize = 0;
     let mut subject_raw = String::new();
     let mut date_raw = String::new();
     let mut content_type = String::new();
     let mut transfer_encoding = String::new();
+    let mut auth_results: Option<String> = None;
 
     for (k, val) in headers {
         match k.as_str() {
-            "message-id" => message_id = val,
-            "from" => from_raw = val,
-            "subject" => subject_raw = val,
-            "date" => date_raw = val,
-            "content-type" => content_type = val,
-            "content-transfer-encoding" => transfer_encoding = val,
+            "message-id" if message_id.is_empty() => message_id = val,
+            "from" => {
+                from_count += 1;
+                if from_count == 1 {
+                    from_raw = val;
+                }
+            }
+            "subject" if subject_raw.is_empty() => subject_raw = val,
+            "date" if date_raw.is_empty() => date_raw = val,
+            "content-type" if content_type.is_empty() => content_type = val,
+            "content-transfer-encoding" if transfer_encoding.is_empty() => transfer_encoding = val,
+            // RFC 8601: keep ONLY the topmost Authentication-Results header (added by our
+            // receiving MX); lower ones may have been forged by the sender.
+            "authentication-results" if auth_results.is_none() => auth_results = Some(val),
             _ => {}
         }
     }
 
-    let (from_name, from_email) = parse_from_header(&decode_rfc2047(&from_raw));
+    // Parse RFC 5322 From structure BEFORE RFC 2047 decoding so encoded display names cannot
+    // smuggle `<...>` or `,` into address parsing.
+    let (from_name, from_email, from_parse_ambiguous) = parse_from_header_strict(&from_raw);
     if from_email.is_empty() {
         return None;
     }
+    let from_ambiguous = from_count != 1 || from_parse_ambiguous;
     let subject = decode_rfc2047(&subject_raw).trim().to_string();
     let received_at = DateTime::parse_from_rfc2822(date_raw.trim())
         .map(|dt| dt.timestamp())
@@ -888,6 +920,8 @@ pub fn parse_header_and_body_bytes(
         snippet,
         body: clean_body,
         received_at,
+        auth_results,
+        from_ambiguous,
     })
 }
 
@@ -1067,19 +1101,407 @@ fn decode_windows_1252(bytes: &[u8]) -> String {
 }
 
 pub fn parse_from_header(from: &str) -> (String, String) {
-    if let (Some(lt), Some(gt)) = (from.find('<'), from.rfind('>')) {
-        if lt < gt {
-            let name = from[..lt].trim().trim_matches('"').trim().to_string();
-            let email = from[lt + 1..gt].trim().to_ascii_lowercase();
-            return (name, email);
+    let (name, email, _) = parse_from_header_strict(from);
+    (name, email)
+}
+
+/// Strictly parses a single-mailbox RFC 5322 `From:` header BEFORE RFC 2047 decoding:
+/// - Strips RFC 5322 comments `(...)` outside quoted strings so `attacker@evil.com (<allow@good.no>)`
+///   resolves to `attacker@evil.com`, never `<allow@good.no>`.
+/// - Ignores `<` / `>` inside quoted display names (`"Fake <allow@good.no>" <attacker@evil.com>`).
+/// - Rejects multi-mailbox headers (top-level `,`), multiple `<...>`, or invalid addr-specs.
+/// - Decodes RFC 2047 ONLY on the display name and strips `<`/`>`/control chars from it.
+///
+/// Returns `(display_name, lowercase_email, is_ambiguous)`.
+pub fn parse_from_header_strict(raw_from: &str) -> (String, String, bool) {
+    let (clean, mut malformed) = strip_rfc5322_comments(raw_from);
+
+    let mut lt_positions = Vec::new();
+    let mut gt_positions = Vec::new();
+    let mut has_unquoted_comma = false;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, c) in clean.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+        } else {
+            match c {
+                '"' => in_quotes = true,
+                '<' => lt_positions.push(idx),
+                '>' => gt_positions.push(idx),
+                ',' => has_unquoted_comma = true,
+                _ => {}
+            }
         }
     }
-    let trimmed = from.trim().trim_matches('"').to_ascii_lowercase();
-    if trimmed.contains('@') {
-        (String::new(), trimmed)
-    } else {
-        (String::new(), String::new())
+
+    if in_quotes || escaped || has_unquoted_comma {
+        malformed = true;
     }
+
+    match (lt_positions.as_slice(), gt_positions.as_slice()) {
+        ([], []) => {
+            let cand = clean.trim();
+            if !malformed && is_valid_addr_spec(cand) {
+                (String::new(), cand.to_ascii_lowercase(), false)
+            } else {
+                (String::new(), String::new(), true)
+            }
+        }
+        ([lt], [gt]) if *lt < *gt => {
+            let before = clean[..*lt].trim();
+            let inside = clean[*lt + 1..*gt].trim();
+            let after = clean[*gt + 1..].trim();
+            if !after.is_empty() {
+                malformed = true;
+            }
+            if !is_valid_addr_spec(inside) {
+                return (String::new(), String::new(), true);
+            }
+            let unquoted_name = unquote_rfc5322(before);
+            let decoded_name = decode_rfc2047(&unquoted_name);
+            let clean_name = sanitize_display_name(&decoded_name);
+            (clean_name, inside.to_ascii_lowercase(), malformed)
+        }
+        _ => (String::new(), String::new(), true),
+    }
+}
+
+fn sanitize_display_name(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c == '<' || c == '>' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn unquote_rfc5322(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for c in inner.chars() {
+            if escaped {
+                out.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn strip_rfc5322_comments(input: &str) -> (String, bool) {
+    let mut out = String::with_capacity(input.len());
+    let mut in_quotes = false;
+    let mut comment_depth: usize = 0;
+    let mut escaped = false;
+    let mut malformed = false;
+
+    for c in input.chars() {
+        if comment_depth > 0 {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '(' {
+                comment_depth += 1;
+            } else if c == ')' {
+                comment_depth -= 1;
+                if comment_depth == 0 {
+                    out.push(' ');
+                }
+            }
+        } else if in_quotes {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+        } else {
+            match c {
+                '"' => {
+                    in_quotes = true;
+                    out.push(c);
+                }
+                '(' => {
+                    comment_depth = 1;
+                }
+                ')' => {
+                    malformed = true;
+                }
+                _ => out.push(c),
+            }
+        }
+    }
+
+    if in_quotes || comment_depth != 0 || escaped {
+        malformed = true;
+    }
+    (out, malformed)
+}
+
+fn split_outside_quotes(input: &str, delim: char) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for c in input.chars() {
+        if in_quotes {
+            cur.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+        } else if c == '"' {
+            in_quotes = true;
+            cur.push(c);
+        } else if c == delim {
+            parts.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    parts.push(cur);
+    parts
+}
+
+fn split_whitespace_outside_quotes(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for c in input.chars() {
+        if in_quotes {
+            cur.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+        } else if c == '"' {
+            in_quotes = true;
+            cur.push(c);
+        } else if c.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn is_valid_addr_spec(s: &str) -> bool {
+    if s.is_empty() || s.len() > 254 || !s.is_ascii() {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || domain.is_empty()
+        || domain.len() > 253
+        || domain.contains('@')
+    {
+        return false;
+    }
+    if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return false;
+    }
+    if !local.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'/'
+                    | b'=' | b'?' | b'^' | b'_' | b'`' | b'{' | b'|' | b'}' | b'~' | b'.'
+            )
+    }) {
+        return false;
+    }
+    is_valid_domain(domain)
+}
+
+fn is_valid_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || !domain.contains('.') {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
+fn domains_align(from_domain: &str, auth_domain: &str) -> bool {
+    let auth = auth_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !is_valid_domain(&auth) {
+        return false;
+    }
+    from_domain == auth || from_domain.ends_with(&format!(".{auth}"))
+}
+
+fn expected_authserv_id(imap_host: &str) -> Option<&'static str> {
+    let h = imap_host.trim().to_ascii_lowercase();
+    if h == "imap.gmail.com"
+        || h == "imap.googlemail.com"
+        || h.ends_with(".gmail.com")
+        || h.ends_with(".googlemail.com")
+    {
+        Some("mx.google.com")
+    } else {
+        None
+    }
+}
+
+/// Verifies that the receiving mail server's topmost `Authentication-Results` header
+/// authenticates the `From:` address's domain (DMARC pass or aligned DKIM pass), so an
+/// attacker cannot bypass the sender allowlist simply by forging the `From:` header.
+pub fn is_sender_authenticated(
+    auth_results: Option<&str>,
+    from_email: &str,
+    expected_authserv_id: Option<&str>,
+) -> bool {
+    let Some(raw) = auth_results else {
+        return false;
+    };
+    let Some((_, from_dom_raw)) = from_email.trim().split_once('@') else {
+        return false;
+    };
+    let from_domain = from_dom_raw.trim().to_ascii_lowercase();
+    if !is_valid_domain(&from_domain) {
+        return false;
+    }
+
+    let (stripped, malformed) = strip_rfc5322_comments(raw);
+    if malformed {
+        return false;
+    }
+
+    let clauses = split_outside_quotes(&stripped, ';');
+    let Some(first_clause) = clauses.first() else {
+        return false;
+    };
+    let authserv_id = first_clause
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('"')
+        .to_ascii_lowercase();
+    if authserv_id.is_empty() {
+        return false;
+    }
+    if let Some(expected) = expected_authserv_id {
+        if !authserv_id.eq_ignore_ascii_case(expected) {
+            return false;
+        }
+    }
+
+    let mut dmarc_passed = false;
+    let mut dkim_aligned_passed = false;
+
+    for clause in clauses.iter().skip(1) {
+        let tokens = split_whitespace_outside_quotes(clause);
+        let Some(first_tok) = tokens.first() else {
+            continue;
+        };
+        if first_tok.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let Some((method_raw, result_raw)) = first_tok.split_once('=') else {
+            continue;
+        };
+        let method = method_raw.trim().to_ascii_lowercase();
+        let result = result_raw.trim().to_ascii_lowercase();
+
+        let props: Vec<(String, String)> = tokens
+            .iter()
+            .skip(1)
+            .filter_map(|t| {
+                let (k, v) = t.split_once('=')?;
+                Some((
+                    k.trim().to_ascii_lowercase(),
+                    unquote_rfc5322(v.trim()).to_ascii_lowercase(),
+                ))
+            })
+            .collect();
+
+        match method.as_str() {
+            "dmarc" => match result.as_str() {
+                "pass" => {
+                    if let Some((_, hfrom)) = props.iter().find(|(k, _)| k == "header.from") {
+                        let hfrom_dom = hfrom.trim_start_matches('@');
+                        if domains_align(&from_domain, hfrom_dom) {
+                            dmarc_passed = true;
+                        }
+                    }
+                }
+                "fail" | "permerror" | "temperror" => {
+                    return false;
+                }
+                _ => {}
+            },
+            "dkim" => {
+                if result == "pass" {
+                    let signing_dom = props
+                        .iter()
+                        .find(|(k, _)| k == "header.d")
+                        .map(|(_, v)| v.as_str())
+                        .or_else(|| {
+                            props
+                                .iter()
+                                .find(|(k, _)| k == "header.i")
+                                .and_then(|(_, v)| v.rsplit_once('@').map(|(_, d)| d))
+                        });
+                    if let Some(sdom) = signing_dom {
+                        if domains_align(&from_domain, sdom) {
+                            dkim_aligned_passed = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    dmarc_passed || dkim_aligned_passed
 }
 
 struct ContentTypeInfo {
@@ -1503,9 +1925,179 @@ mod tests {
         assert_eq!(decode_rfc2047(latin), "Faktura for strøm og båt");
 
         let b = "=?UTF-8?B?U8O4c3RlciBTw7hyZW5zZW4=?= <soster@example.no>";
-        let (name, email) = parse_from_header(&decode_rfc2047(b));
+        let (name, email) = parse_from_header(b);
         assert_eq!(name, "Søster Sørensen");
         assert_eq!(email, "soster@example.no");
+    }
+
+    #[test]
+    fn from_parser_blocks_crafted_headers_and_allows_legitimate_formats() {
+        // Legitimate formats
+        let (name, email, amb) = parse_from_header_strict("\"Nordmann, Ola\" <ola@example.no>");
+        assert_eq!(name, "Nordmann, Ola");
+        assert_eq!(email, "ola@example.no");
+        assert!(!amb);
+
+        let (name, email, amb) = parse_from_header_strict("\"SAS (Norway)\" <no-reply@sas.no>");
+        assert_eq!(name, "SAS (Norway)");
+        assert_eq!(email, "no-reply@sas.no");
+        assert!(!amb);
+
+        let (name, email, amb) = parse_from_header_strict("no-reply@sas.no");
+        assert_eq!(name, "");
+        assert_eq!(email, "no-reply@sas.no");
+        assert!(!amb);
+
+        // Attack 1: Fake address smuggled inside RFC 5322 comment
+        let (_, email, amb) = parse_from_header_strict("attacker@evil.com (<sveina@gmail.com>)");
+        assert_eq!(email, "attacker@evil.com");
+        assert!(!amb);
+
+        // Attack 2: Fake address inside quoted display name
+        let (name, email, amb) =
+            parse_from_header_strict("\"Fake <sveina@gmail.com>\" <attacker@evil.com>");
+        assert_eq!(email, "attacker@evil.com");
+        assert!(!name.contains('<') && !name.contains('>'));
+        assert!(!amb);
+
+        // Attack 3: RFC 2047 encoded `<sveina@gmail.com>` in display name
+        let (name, email, amb) = parse_from_header_strict(
+            "=?UTF-8?Q?=3Csveina=40gmail.com=3E?= <attacker@evil.com>",
+        );
+        assert_eq!(email, "attacker@evil.com");
+        assert!(!name.contains('<') && !name.contains('>'));
+        assert!(!amb);
+
+        // Attack 4: RFC 2047 encoded `<sveina@gmail.com>` with no real angle-addr
+        let (_, email, amb) = parse_from_header_strict("=?UTF-8?Q?foo_=3Csveina=40gmail.com=3E?=");
+        assert!(email.is_empty());
+        assert!(amb);
+
+        // Attack 5: Quoted string with no real address
+        let (_, email, amb) = parse_from_header_strict("\"Fake <sveina@gmail.com>\"");
+        assert!(email.is_empty());
+        assert!(amb);
+
+        // Attack 6: Multi-mailbox / comma-separated / double angle-bracket From
+        for crafted in [
+            "sveina@gmail.com, attacker@evil.com",
+            "<sveina@gmail.com>, <attacker@evil.com>",
+            "<sveina@gmail.com> <attacker@evil.com>",
+            "\"Unclosed <sveina@gmail.com>",
+            "<sveina@gmail.com> extra@evil.com",
+        ] {
+            let (_, email, amb) = parse_from_header_strict(crafted);
+            assert!(
+                amb || email.is_empty(),
+                "crafted From header must be rejected/ambiguous: {crafted}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_from_and_forged_auth_results_never_authenticate() {
+        // Duplicate From headers -> must mark from_ambiguous = true
+        let dup_hdr = concat!(
+            "Message-ID: <dup@evil.com>\r\n",
+            "Authentication-Results: mx.google.com; dkim=pass header.i=@gmail.com; dmarc=pass header.from=gmail.com\r\n",
+            "From: attacker@evil.com\r\n",
+            "From: sveina@gmail.com\r\n",
+            "Subject: Hi\r\n",
+        );
+        let parsed = parse_header_and_body("1", dup_hdr, "body").unwrap();
+        assert_eq!(parsed.from_email, "attacker@evil.com");
+        assert!(parsed.from_ambiguous);
+
+        // Forged 2nd Authentication-Results below Gmail's real failing header -> must keep ONLY topmost
+        let forged_auth_hdr = concat!(
+            "Message-ID: <spoof@evil.com>\r\n",
+            "Authentication-Results: mx.google.com;\r\n",
+            "       dkim=pass header.i=@evil.com header.s=s1;\r\n",
+            "       spf=pass (google.com: domain of b@evil.com) smtp.mailfrom=b@evil.com;\r\n",
+            "       dmarc=fail (p=NONE sp=QUARANTINE dis=NONE) header.from=gmail.com\r\n",
+            "Authentication-Results: mx.google.com; dkim=pass header.i=@gmail.com; dmarc=pass header.from=gmail.com\r\n",
+            "From: sveina@gmail.com\r\n",
+            "Subject: Urgent\r\n",
+        );
+        let parsed = parse_header_and_body("2", forged_auth_hdr, "body").unwrap();
+        assert!(!is_sender_authenticated(
+            parsed.auth_results.as_deref(),
+            &parsed.from_email,
+            Some("mx.google.com"),
+        ));
+    }
+
+    #[test]
+    fn authentication_results_verification_handles_dmarc_dkim_and_spoofing() {
+        // Real Gmail DMARC + DKIM pass
+        let gmail_ok = "mx.google.com; dkim=pass header.i=@gmail.com header.s=20230601; spf=pass (google.com: domain of sveina@gmail.com designates 209.85.220.41 as permitted sender) smtp.mailfrom=sveina@gmail.com; dmarc=pass (p=NONE sp=QUARANTINE dis=NONE) header.from=gmail.com";
+        assert!(is_sender_authenticated(
+            Some(gmail_ok),
+            "sveina@gmail.com",
+            Some("mx.google.com"),
+        ));
+
+        // Subdomain From with org-domain DMARC / DKIM alignment
+        let sas_ok = "mx.google.com; dkim=pass header.i=@flysas.com; dmarc=pass (p=REJECT) header.from=flysas.com";
+        assert!(is_sender_authenticated(
+            Some(sas_ok),
+            "no-reply@msg.flysas.com",
+            Some("mx.google.com"),
+        ));
+
+        // Domain without DMARC record, aligned DKIM pass
+        let dkim_only_ok = "mx.google.com; dkim=pass header.i=@brage.info header.s=default; spf=pass smtp.mailfrom=svein@brage.info";
+        assert!(is_sender_authenticated(
+            Some(dkim_only_ok),
+            "svein@brage.info",
+            Some("mx.google.com"),
+        ));
+
+        // Missing Authentication-Results -> reject
+        assert!(!is_sender_authenticated(
+            None,
+            "sveina@gmail.com",
+            Some("mx.google.com"),
+        ));
+
+        // Unaligned DKIM (attacker signs with evil.com while spoofing From: gmail.com) -> reject
+        let unaligned = "mx.google.com; dkim=pass header.i=@evil.com; spf=pass smtp.mailfrom=x@evil.com";
+        assert!(!is_sender_authenticated(
+            Some(unaligned),
+            "sveina@gmail.com",
+            Some("mx.google.com"),
+        ));
+
+        // Smuggled `; dmarc=pass header.from=gmail.com` inside SPF comment -> reject!
+        let smuggled_comment = "mx.google.com; spf=pass (google.com: domain of \"a; dmarc=pass header.from=gmail.com\"@evil.com) smtp.mailfrom=a@evil.com; dmarc=fail header.from=gmail.com";
+        assert!(!is_sender_authenticated(
+            Some(smuggled_comment),
+            "sveina@gmail.com",
+            Some("mx.google.com"),
+        ));
+
+        let smuggled_no_dmarc = "mx.google.com; spf=pass (domain of x; dmarc=pass header.from=gmail.com) smtp.mailfrom=x@evil.com";
+        assert!(!is_sender_authenticated(
+            Some(smuggled_no_dmarc),
+            "sveina@gmail.com",
+            Some("mx.google.com"),
+        ));
+
+        // Wrong authserv-id on Gmail host -> reject
+        let wrong_mx = "evil.example; dmarc=pass header.from=gmail.com";
+        assert!(!is_sender_authenticated(
+            Some(wrong_mx),
+            "sveina@gmail.com",
+            Some("mx.google.com"),
+        ));
+
+        // Explicit dmarc=fail overrides dkim=pass -> reject
+        let dmarc_fail = "mx.google.com; dkim=pass header.i=@gmail.com; dmarc=fail header.from=gmail.com";
+        assert!(!is_sender_authenticated(
+            Some(dmarc_fail),
+            "sveina@gmail.com",
+            Some("mx.google.com"),
+        ));
     }
 
     #[test]

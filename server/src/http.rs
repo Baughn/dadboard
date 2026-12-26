@@ -836,8 +836,11 @@ async fn family_diagnostics(State(state): State<Arc<AppState>>) -> Json<Diagnost
     })
 }
 
-async fn family_ui_html() -> Html<&'static str> {
-    Html(include_str!("family_ui.html"))
+async fn family_ui_html() -> impl IntoResponse {
+    (
+        [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+        Html(include_str!("family_ui.html")),
+    )
 }
 
 #[cfg(test)]
@@ -1036,5 +1039,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn family_ui_avoids_unescaped_json_in_inline_handlers() {
+        let (app, _, _) = test_app();
+        let resp = app
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(
+            !html.contains("JSON.stringify(m.summary)"),
+            "family UI must not interpolate unescaped JSON into onclick attributes"
+        );
+        assert!(
+            !html.contains("JSON.stringify(rawEmail)"),
+            "family UI must not interpolate unescaped rawEmail into onclick attributes"
+        );
+        assert!(html.contains("escapeHtml(m.summary)"));
+        assert!(html.contains("escapeHtml(m.sender)"));
+        assert!(html.contains("escapeHtml(m.kind)"));
     }
 }
