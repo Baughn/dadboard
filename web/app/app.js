@@ -293,6 +293,10 @@
       }
     }
     renderAll();
+    var ackBtn = document.querySelector('[data-ack-kind="' + kind + '"][data-ack-id="' + id + '"]');
+    if (ackBtn) {
+      ackBtn.classList.add("just-acked");
+    }
     if (bridge() && typeof bridge().ackItem === "function") {
       try { bridge().ackItem(kind, Number(id)); } catch (_) {}
     }
@@ -315,21 +319,19 @@
     }, 4500);
   }
 
-  // Instant tactile visual feedback on first finger contact (helps dry-finger touchscreens)
-  document.addEventListener("pointerdown", function (ev) {
+  // Instant tactile visual feedback on first finger contact (touchstart + pointerdown)
+  // Kept visible for >=220ms so even a brief dry-finger tap is unmistakably confirmed.
+  function markPressed(ev) {
     var btn = ev.target && ev.target.closest && ev.target.closest("button");
     if (btn && !btn.disabled) {
       btn.classList.add("is-pressed");
+      setTimeout(function () {
+        btn.classList.remove("is-pressed");
+      }, 220);
     }
-  });
-  function clearPressed() {
-    document.querySelectorAll("button.is-pressed").forEach(function (b) {
-      b.classList.remove("is-pressed");
-    });
   }
-  document.addEventListener("pointerup", clearPressed);
-  document.addEventListener("pointercancel", clearPressed);
-  document.addEventListener("pointerleave", clearPressed);
+  document.addEventListener("pointerdown", markPressed, { passive: true });
+  document.addEventListener("touchstart", markPressed, { passive: true });
 
   document.addEventListener("click", function (ev) {
     if (ev.target && ev.target.id === "night-dim") {
@@ -343,18 +345,22 @@
     if (!debouncedTap()) return;
 
     if (target.id === "btn-back-overview") {
-      state.focusZone = null;
-      state.focusPage = 0;
-      resetIdleTimer();
-      renderAll();
+      setTimeout(function () {
+        state.focusZone = null;
+        state.focusPage = 0;
+        resetIdleTimer();
+        renderAll();
+      }, 90);
       return;
     }
     var focus = target.getAttribute("data-focus");
     if (focus) {
-      state.focusZone = focus;
-      state.focusPage = 0;
-      resetIdleTimer();
-      renderAll();
+      setTimeout(function () {
+        state.focusZone = focus;
+        state.focusPage = 0;
+        resetIdleTimer();
+        renderAll();
+      }, 90);
       return;
     }
     var delta = target.getAttribute("data-page-delta");

@@ -32,14 +32,15 @@ html, body {
 }
 
 button {
-  transition: transform 110ms ease, background-color 110ms ease, border-color 110ms ease, box-shadow 110ms ease;
+  transition: transform 140ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease, opacity 140ms ease;
   touch-action: manipulation;
 }
 
 button:active,
 button.is-pressed {
-  transform: scale(0.95);
-  box-shadow: inset 0 3px 8px rgba(0, 0, 0, 0.22);
+  transition: none;
+  transform: scale(0.93);
+  box-shadow: 0 0 0 6px rgba(26, 26, 26, 0.22), inset 0 4px 10px rgba(0, 0, 0, 0.28);
 }
 
 .btn-expand:active,
@@ -48,8 +49,9 @@ button.is-pressed {
 .btn-back.is-pressed,
 .btn-page:active,
 .btn-page.is-pressed {
-  background: #DFD8CA;
-  border-color: var(--ink);
+  background: #1A1A1A;
+  color: #FFFFFF;
+  border-color: #1A1A1A;
 }
 
 .btn-ack:active,
@@ -58,9 +60,13 @@ button.is-pressed {
   color: #FFFFFF;
 }
 
+.btn-ack.just-acked {
+  animation: ack-pop 420ms ease-out;
+}
+
 .rail-tab:active,
 .rail-tab.is-pressed {
-  background: #333333;
+  background: #1A1A1A;
   color: #FFFFFF;
 }
 
@@ -76,28 +82,43 @@ button.is-pressed {
 }
 
 .tv-btn.is-tuning {
-  background: var(--tv);
+  opacity: 1 !important;
+  background: var(--green);
   color: #FFFFFF;
-  border-color: #16222E;
-  animation: pulse-tune 900ms ease-in-out infinite;
+  border-color: #144D2F;
+  transform: scale(0.97);
+  box-shadow: 0 0 0 6px rgba(29, 107, 66, 0.28);
+  animation: pulse-tune 850ms ease-in-out infinite;
 }
 
 .tv-btn.is-tuning .ch-num {
-  color: #DCE5EE;
+  color: #E3F3EA;
+  font-weight: 700;
 }
 
 .tv-escape:active,
 .tv-escape.is-pressed {
-  background: #16222E;
+  background: var(--green);
+  border-color: #144D2F;
 }
 
 .tv-escape.is-tuning {
-  animation: pulse-tune 900ms ease-in-out infinite;
+  opacity: 1 !important;
+  background: var(--green);
+  border-color: #144D2F;
+  box-shadow: 0 0 0 6px rgba(29, 107, 66, 0.28);
+  animation: pulse-tune 850ms ease-in-out infinite;
 }
 
 @keyframes pulse-tune {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.72; }
+  0%, 100% { box-shadow: 0 0 0 6px rgba(29, 107, 66, 0.35); }
+  50% { box-shadow: 0 0 0 2px rgba(29, 107, 66, 0.12); }
+}
+
+@keyframes ack-pop {
+  0% { transform: scale(0.92); background: var(--green); color: #FFFFFF; }
+  60% { transform: scale(1.03); background: var(--green-bg); color: var(--green); }
+  100% { transform: scale(1); }
 }
 
 .hidden { display: none !important; }
@@ -364,8 +385,8 @@ button.is-pressed {
   color: var(--ink-muted);
 }
 
-.tv-btn:disabled, .tv-escape:disabled {
-  opacity: 0.55;
+.tv-btn:disabled:not(.is-tuning), .tv-escape:disabled:not(.is-tuning) {
+  opacity: 0.42;
 }
 
 .tv-escape {
