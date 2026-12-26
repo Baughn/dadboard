@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
+use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -190,6 +191,11 @@ impl Database {
                 approved INTEGER NOT NULL DEFAULT 0,
                 acked_at INTEGER,
                 external_id TEXT UNIQUE
+            );
+
+            CREATE TABLE IF NOT EXISTS dismissed_emails (
+                external_id TEXT PRIMARY KEY,
+                dismissed_at INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS allowed_senders (
@@ -435,23 +441,34 @@ impl Database {
         })
     }
 
-    /// Inserts an ingested email if its `external_id` has not already been seen.
+    /// Returns true if an email with this `external_id` is currently stored or was previously dismissed.
+    pub fn has_seen_email(&self, external_id: &str) -> Result<bool> {
+        let ext = external_id.trim();
+        if ext.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let exists = conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE external_id = ?1 \
+                 UNION ALL \
+                 SELECT 1 FROM dismissed_emails WHERE external_id = ?1 \
+                 LIMIT 1",
+                params![ext],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        Ok(exists)
+    }
+
+    /// Inserts an ingested email if its `external_id` has not already been seen (stored or dismissed).
     /// Returns `Ok(Some(msg))` when newly inserted, `Ok(None)` when deduplicated.
     pub fn ingest_email_if_new(&self, input: &NewMessage) -> Result<Option<BoardMessage>> {
         let Some(ext) = input.external_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             return self.create_message(input).map(Some);
         };
-        let exists: bool = {
-            let conn = self.conn.lock().unwrap();
-            conn.query_row(
-                "SELECT 1 FROM messages WHERE external_id = ?1 LIMIT 1",
-                params![ext],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false)
-        };
-        if exists {
+        if self.has_seen_email(ext)? {
             return Ok(None);
         }
         self.create_message(input).map(Some)
@@ -471,6 +488,20 @@ impl Database {
 
     pub fn delete_message(&self, id: i64) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
+        let ext: Option<String> = conn
+            .query_row(
+                "SELECT external_id FROM messages WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(ext) = ext.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            conn.execute(
+                "INSERT OR IGNORE INTO dismissed_emails (external_id, dismissed_at) VALUES (?1, ?2)",
+                params![ext, Utc::now().timestamp()],
+            )?;
+        }
         let rows = conn.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
         Ok(rows > 0)
     }
@@ -1045,7 +1076,15 @@ mod tests {
             approved: true,
             external_id: Some("<msg-123@sas.no>".into()),
         };
-        assert!(db.ingest_email_if_new(&msg).unwrap().is_some());
+        let inserted = db.ingest_email_if_new(&msg).unwrap().unwrap();
         assert!(db.ingest_email_if_new(&msg).unwrap().is_none(), "duplicate Message-ID must be ignored");
+
+        // Deleting a triaged/spam email records a tombstone so the next IMAP poll will NOT re-ingest it
+        assert!(db.delete_message(inserted.id).unwrap());
+        assert!(db.has_seen_email("<msg-123@sas.no>").unwrap());
+        assert!(
+            db.ingest_email_if_new(&msg).unwrap().is_none(),
+            "dismissed Message-ID must never be re-ingested"
+        );
     }
 }

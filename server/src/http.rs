@@ -16,7 +16,9 @@ use tokio::sync::{Mutex, broadcast};
 use crate::alerts::{AlertEngine, AlertSink};
 use crate::db::{AllowedSender, Database, FamilyContact, NewEvent, NewMessage, NewSituation, ScheduleEvent};
 use crate::diag::{DiagEntry, DiagLog};
-use crate::imap::{ImapConfig, poll_imap_once};
+use crate::imap::{
+    ImapConfig, ImapSearchRequest, ImapSearchResponse, poll_imap_once, search_imap_emails,
+};
 use crate::tunnel::TunnelHub;
 use crate::tv::TvController;
 
@@ -103,6 +105,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/family/allowed-senders", post(family_add_allowed_sender))
         .route("/api/family/allowed-senders/{id}", delete(family_delete_allowed_sender))
         .route("/api/family/imap/poll", post(family_poll_imap_now))
+        .route("/api/family/imap/search", post(family_search_imap))
         .route("/api/family/screenshot", get(family_get_screenshot))
         .route("/api/family/tablet/command", post(family_tablet_command))
         .route("/api/family/tv/tune/{channel}", post(family_tv_tune))
@@ -710,6 +713,36 @@ async fn family_poll_imap_now(
     }
 }
 
+async fn family_search_imap(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ImapSearchRequest>,
+) -> Result<Json<ImapSearchResponse>, (StatusCode, String)> {
+    let Some(cfg) = state.imap.as_ref() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "IMAP er ikke konfigurert i dadboard.env ennå".into(),
+        ));
+    };
+    match search_imap_emails(cfg, &req).await {
+        Ok(resp) => {
+            state.diag.push(
+                "imap",
+                format!(
+                    "search ok: mailbox={}, total_matches={}, returned={}",
+                    resp.mailbox,
+                    resp.total_matches,
+                    resp.emails.len()
+                ),
+            );
+            Ok(Json(resp))
+        }
+        Err(err) => {
+            state.diag.push("imap", format!("search FAILED: {err}"));
+            Err((StatusCode::BAD_GATEWAY, err.to_string()))
+        }
+    }
+}
+
 async fn family_get_screenshot(State(state): State<Arc<AppState>>) -> Result<Response, StatusCode> {
     let Some((_, bytes)) = state
         .db
@@ -988,5 +1021,20 @@ mod tests {
         assert_eq!(zip_resp.status(), StatusCode::OK);
         let zip_bytes = axum::body::to_bytes(zip_resp.into_body(), 1024 * 1024).await.unwrap();
         assert_eq!(zip_bytes.as_ref(), signed.zip_bytes.as_slice());
+    }
+
+    #[tokio::test]
+    async fn imap_search_returns_bad_request_when_imap_not_configured() {
+        let (app, _, _) = test_app();
+        let resp = app
+            .oneshot(
+                Request::post("/api/family/imap/search")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"query":"ZQQOXM"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }
