@@ -190,6 +190,7 @@ async fn fetch_recent_emails(cfg: &ImapConfig) -> Result<Vec<ParsedEmail>> {
         })
         .unwrap_or(0);
 
+    tracing::info!(mailbox = %cfg.mailbox, exists, "IMAP EXAMINE succeeded");
     if exists == 0 {
         let _ = send_cmd(&mut reader, "A9", "LOGOUT").await;
         return Ok(Vec::new());
@@ -207,7 +208,8 @@ async fn fetch_recent_emails(cfg: &ImapConfig) -> Result<Vec<ParsedEmail>> {
         reader.get_mut().flush().await?;
 
         let mut uid = format!("seq-{seq}");
-        let mut literals: Vec<Vec<u8>> = Vec::new();
+        let mut header_bytes: Option<Vec<u8>> = None;
+        let mut body_bytes: Option<Vec<u8>> = None;
         loop {
             let line = read_line_timeout(&mut reader).await?;
             if let Some(u) = extract_uid(&line) {
@@ -217,11 +219,20 @@ async fn fetch_recent_emails(cfg: &ImapConfig) -> Result<Vec<ParsedEmail>> {
                 let read_len = lit_len.min(64 * 1024);
                 let mut buf = vec![0u8; read_len];
                 tokio::time::timeout(IMAP_IO_TIMEOUT, reader.read_exact(&mut buf)).await??;
-                literals.push(buf);
                 if lit_len > read_len {
                     // Drain excess if server ignored partial size
                     let mut drain = vec![0u8; lit_len - read_len];
                     tokio::time::timeout(IMAP_IO_TIMEOUT, reader.read_exact(&mut drain)).await??;
+                }
+                let upper = line.to_ascii_uppercase();
+                if upper.contains("HEADER") {
+                    header_bytes = Some(buf);
+                } else if upper.contains("TEXT") {
+                    body_bytes = Some(buf);
+                } else if header_bytes.is_none() {
+                    header_bytes = Some(buf);
+                } else if body_bytes.is_none() {
+                    body_bytes = Some(buf);
                 }
             }
             if line.starts_with(&format!("{tag} ")) {
@@ -229,11 +240,10 @@ async fn fetch_recent_emails(cfg: &ImapConfig) -> Result<Vec<ParsedEmail>> {
             }
         }
 
-        if let Some(header_bytes) = literals.first() {
-            let header_str = String::from_utf8_lossy(header_bytes);
-            let body_raw = literals
-                .get(1)
-                .map(|b| String::from_utf8_lossy(b).to_string())
+        if let Some(hdr_buf) = header_bytes {
+            let header_str = String::from_utf8_lossy(&hdr_buf);
+            let body_raw = body_bytes
+                .map(|b| String::from_utf8_lossy(&b).to_string())
                 .unwrap_or_default();
             if let Some(parsed) = parse_header_and_body(&uid, &header_str, &body_raw) {
                 results.push(parsed);
