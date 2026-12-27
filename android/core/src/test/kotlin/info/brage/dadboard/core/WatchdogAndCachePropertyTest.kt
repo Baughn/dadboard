@@ -105,6 +105,49 @@ class WatchdogAndCachePropertyTest {
     }
 
     @Test
+    fun interruptedTrialRetriesAfterRebootAndBlacklistsAfterThreeInterruptedTries(@TempDir tmp: File) {
+        val stateFile = File(tmp, "state.json")
+        var now = 1_000L
+
+        // Promote v4 (seq 4)
+        val wd0 = WatchdogStateMachine(stateFile)
+        wd0.startTrial(Slot.SLOT_A, "v4", 4L, now)
+        now += 2_000L
+        wd0.onReady("v4", now)
+        repeat(13) {
+            now += 10_000L
+            wd0.onHeartbeat(now)
+        }
+        assertEquals(WatchdogMode.PROMOTED, wd0.mode)
+        assertEquals(4L, wd0.highestSeenSeq)
+
+        // Start v6 (seq 6) trial, then simulate reboot before 2-minute promotion (attempt 1)
+        val acts1 = wd0.startTrial(wd0.nextInactiveSlot(), "v6", 6L, now)
+        assertTrue(acts1.isNotEmpty())
+        assertEquals(4L, wd0.highestSeenSeq, "highestSeenSeq must not advance before promotion or failure")
+
+        // After reboot #1: back on v4, v6 is STILL acceptable and NOT blacklisted
+        val wd1 = WatchdogStateMachine(stateFile)
+        assertEquals("v4", wd1.active.version)
+        assertEquals(4L, wd1.highestSeenSeq)
+        assertFalse(wd1.blacklistedVersions.contains("v6"))
+        assertTrue(wd1.canAcceptBundle("v6", 6L))
+
+        // Attempt 2 interrupted by reboot
+        assertTrue(wd1.startTrial(wd1.nextInactiveSlot(), "v6", 6L, now).isNotEmpty())
+        val wd2 = WatchdogStateMachine(stateFile)
+        assertTrue(wd2.canAcceptBundle("v6", 6L))
+
+        // Attempt 3 interrupted by reboot -> on next boot, v6 is blacklisted and highestSeenSeq advances to 6
+        assertTrue(wd2.startTrial(wd2.nextInactiveSlot(), "v6", 6L, now).isNotEmpty())
+        val wd3 = WatchdogStateMachine(stateFile)
+        assertEquals("v4", wd3.active.version)
+        assertTrue(wd3.blacklistedVersions.contains("v6"))
+        assertEquals(6L, wd3.highestSeenSeq)
+        assertFalse(wd3.canAcceptBundle("v6", 6L))
+    }
+
+    @Test
     fun twoPhaseDataCacheOnlyCommitsOnMatchingAck(@TempDir tmp: File) {
         val cacheFile = File(tmp, "last_good_data.json")
         val cache = DataCache(cacheFile)

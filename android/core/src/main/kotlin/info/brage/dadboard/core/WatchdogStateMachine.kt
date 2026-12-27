@@ -49,6 +49,7 @@ class WatchdogStateMachine(
         const val PROMOTED_CRASH_WINDOW_MS = 120_000L
         const val PROMOTED_CRASH_THRESHOLD = 5
         const val PROMOTED_COOLDOWN_MS = 600_000L // 10 min
+        const val MAX_INTERRUPTED_TRIAL_ATTEMPTS = 3
     }
 
     var mode: WatchdogMode = WatchdogMode.FACTORY
@@ -59,6 +60,10 @@ class WatchdogStateMachine(
         private set
     var highestSeenSeq: Long = 0L
         private set
+
+    private var pendingTrialVersion: String? = null
+    private var pendingTrialSeq: Long = 0L
+    private var pendingTrialAttempts: Int = 0
 
     private val _blacklisted = LinkedHashSet<String>()
     val blacklistedVersions: Set<String> get() = _blacklisted.toSet()
@@ -83,6 +88,9 @@ class WatchdogStateMachine(
     }
 
     fun canAcceptBundle(version: String, manifestSeq: Long): Boolean {
+        if (mode == WatchdogMode.TRIAL && active.version == version && active.manifestSeq == manifestSeq) {
+            return false
+        }
         if (manifestSeq <= highestSeenSeq) return false
         if (_blacklisted.contains(version)) return false
         return true
@@ -95,7 +103,15 @@ class WatchdogStateMachine(
         }
         mode = WatchdogMode.TRIAL
         active = SlotRef(slot, version, manifestSeq)
-        highestSeenSeq = maxOf(highestSeenSeq, manifestSeq)
+        // Do NOT advance highestSeenSeq until promotion or failure: a reboot/power cut
+        // during the 2-minute trial must be allowed to retry up to MAX_INTERRUPTED_TRIAL_ATTEMPTS.
+        if (pendingTrialVersion == version && pendingTrialSeq == manifestSeq) {
+            pendingTrialAttempts += 1
+        } else {
+            pendingTrialVersion = version
+            pendingTrialSeq = manifestSeq
+            pendingTrialAttempts = 1
+        }
         trialStartedAtMs = nowMs
         trialReadyAtMs = null
         trialLastHeartbeatAtMs = null
@@ -215,6 +231,10 @@ class WatchdogStateMachine(
             uptime >= TRIAL_PROMOTE_UPTIME_MS
         ) {
             knownGood = active
+            highestSeenSeq = maxOf(highestSeenSeq, active.manifestSeq)
+            pendingTrialVersion = null
+            pendingTrialSeq = 0L
+            pendingTrialAttempts = 0
             mode = WatchdogMode.PROMOTED
             promotedCrashTimestamps.clear()
             persistState()
@@ -225,10 +245,15 @@ class WatchdogStateMachine(
 
     private fun failTrial(reason: String, nowMs: Long): List<WatchdogAction> {
         val badVersion = active.version
+        val badSeq = active.manifestSeq
         // Never blacklist knownGood even if somehow version collided
         if (knownGood?.version != badVersion && badVersion != "factory") {
             _blacklisted.add(badVersion)
         }
+        highestSeenSeq = maxOf(highestSeenSeq, badSeq)
+        pendingTrialVersion = null
+        pendingTrialSeq = 0L
+        pendingTrialAttempts = 0
         val kg = knownGood
         val actions = mutableListOf<WatchdogAction>(
             WatchdogAction.NotifyTrialBlacklisted(badVersion, reason)
@@ -289,6 +314,29 @@ class WatchdogStateMachine(
             // Enforce invariant even if file was manually tampered: knownGood is never blacklisted
             knownGood?.let { _blacklisted.remove(it.version) }
 
+            pendingTrialVersion = null
+            pendingTrialSeq = 0L
+            pendingTrialAttempts = 0
+            var needsPersist = false
+            obj.optJSONObject("pending_trial")?.let { pt ->
+                val pVer = pt.optString("version", "")
+                val pSeq = pt.optLong("manifest_seq", 0L)
+                val pAtt = pt.optInt("attempts", 0)
+                if (pVer.isNotEmpty() && pSeq > 0L) {
+                    if (pAtt >= MAX_INTERRUPTED_TRIAL_ATTEMPTS) {
+                        if (knownGood?.version != pVer && pVer != "factory") {
+                            _blacklisted.add(pVer)
+                        }
+                        highestSeenSeq = maxOf(highestSeenSeq, pSeq)
+                        needsPersist = true
+                    } else {
+                        pendingTrialVersion = pVer
+                        pendingTrialSeq = pSeq
+                        pendingTrialAttempts = pAtt
+                    }
+                }
+            }
+
             val kg = knownGood
             if (kg != null) {
                 mode = WatchdogMode.PROMOTED
@@ -297,11 +345,17 @@ class WatchdogStateMachine(
                 mode = WatchdogMode.FACTORY
                 active = SlotRef(Slot.FACTORY, "factory", 0L)
             }
+            if (needsPersist) {
+                persistState()
+            }
         } catch (_: Exception) {
             // Corrupt/truncated state.json -> boot cleanly into FACTORY
             mode = WatchdogMode.FACTORY
             active = SlotRef(Slot.FACTORY, "factory", 0L)
             knownGood = null
+            pendingTrialVersion = null
+            pendingTrialSeq = 0L
+            pendingTrialAttempts = 0
             cooldownUntilMs = null
         }
     }
@@ -321,6 +375,16 @@ class WatchdogStateMachine(
                     .put("slot", kg.slot.name)
                     .put("version", kg.version)
                     .put("manifest_seq", kg.manifestSeq)
+            )
+        }
+        val ptVer = pendingTrialVersion
+        if (ptVer != null && pendingTrialSeq > 0L) {
+            obj.put(
+                "pending_trial",
+                JSONObject()
+                    .put("version", ptVer)
+                    .put("manifest_seq", pendingTrialSeq)
+                    .put("attempts", pendingTrialAttempts)
             )
         }
         val tmp = File(f.parentFile, "${f.name}.tmp")

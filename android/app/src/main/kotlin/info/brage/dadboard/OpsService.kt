@@ -370,6 +370,7 @@ class OpsService : Service() {
             }
             val version = manifestResp.getString("version")
             val seq = manifestResp.getLong("manifest_seq")
+            if (version == lastVersion) return
             if (!wd.canAcceptBundle(version, seq)) {
                 if (version != wd.active.version) {
                     reportOpsLog(
