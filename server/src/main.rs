@@ -184,6 +184,11 @@ async fn cmd_serve() -> Result<()> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
+    let apk_dir = std::env::var("DADBOARD_APK_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/dadboard/apk"));
     let diag = Arc::new(DiagLog::new());
 
     let state = Arc::new(AppState {
@@ -193,6 +198,7 @@ async fn cmd_serve() -> Result<()> {
         diag: diag.clone(),
         imap: imap_cfg.clone(),
         trigger_dir: trigger_dir.clone(),
+        apk_dir,
         alerts: alerts.clone(),
         alert_sink: alert_sink.clone(),
         tablet_token,

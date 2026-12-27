@@ -22,4 +22,5 @@ val hasAndroidSdk = !System.getenv("ANDROID_HOME").isNullOrBlank() ||
     file("local.properties").exists()
 if (hasAndroidSdk) {
     include(":app")
+    include(":supervisor")
 }

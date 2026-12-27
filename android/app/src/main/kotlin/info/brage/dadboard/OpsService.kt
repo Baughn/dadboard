@@ -45,6 +45,7 @@ class OpsService : Service() {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    private lateinit var appConfig: AppConfig
     private lateinit var tcpForwarder: LanTcpForwarder
     private lateinit var targetResolver: TargetResolver
 
@@ -121,6 +122,7 @@ class OpsService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        appConfig = AppConfig.load(this)
         tcpForwarder = LanTcpForwarder(this)
         val discovery = AltiboxDiscovery(this)
         targetResolver = TargetResolver(initialAltiboxIp = "192.168.10.87") {
@@ -151,6 +153,10 @@ class OpsService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf(startId)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
@@ -176,8 +182,8 @@ class OpsService : Service() {
 
     private fun authedReq(path: String): Request.Builder =
         Request.Builder()
-            .url(BuildConfig.SERVER_BASE_URL.trimEnd('/') + path)
-            .header("Authorization", "Bearer ${BuildConfig.TABLET_TOKEN}")
+            .url(appConfig.serverBaseUrl.trimEnd('/') + path)
+            .header("Authorization", "Bearer ${appConfig.tabletToken}")
 
     private fun scheduleReconnect() {
         if (reconnectScheduled.compareAndSet(false, true)) {
@@ -192,12 +198,12 @@ class OpsService : Service() {
 
     private fun connectWs() {
         ws?.cancel()
-        val wsUrl = BuildConfig.SERVER_BASE_URL.trimEnd('/')
+        val wsUrl = appConfig.serverBaseUrl.trimEnd('/')
             .replaceFirst("https://", "wss://")
             .replaceFirst("http://", "ws://") + "/api/tablet/ws"
         val req = Request.Builder()
             .url(wsUrl)
-            .header("Authorization", "Bearer ${BuildConfig.TABLET_TOKEN}")
+            .header("Authorization", "Bearer ${appConfig.tabletToken}")
             .build()
 
         ws = client.newWebSocket(req, object : WebSocketListener() {
@@ -337,7 +343,7 @@ class OpsService : Service() {
     }
 
     private fun checkAndStageBundle() {
-        if (BuildConfig.BUNDLE_PUBKEY_SPKI_B64.isBlank()) return
+        if (appConfig.bundlePubkeySpkiB64.isBlank()) return
         try {
             val wd = WatchdogStateMachine(File(filesDir, "state.json"))
             val manifestResp = client.newCall(authedReq("/api/tablet/manifest").get().build()).execute().use { resp ->
@@ -354,7 +360,7 @@ class OpsService : Service() {
                 resp.body?.bytes() ?: return
             }
 
-            val pubKey = BundleVerifier.loadSpkiPublicKey(BuildConfig.BUNDLE_PUBKEY_SPKI_B64)
+            val pubKey = BundleVerifier.loadSpkiPublicKey(appConfig.bundlePubkeySpkiB64)
             val verified = BundleVerifier.verify(
                 manifestJson = manifestResp.getString("manifest_json"),
                 manifestSigBase64 = manifestResp.getString("manifest_sig_b64"),

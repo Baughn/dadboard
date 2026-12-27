@@ -4,7 +4,9 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.admin.DevicePolicyManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -20,6 +22,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.text.InputType
 import android.util.Base64
+import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.PixelCopy
@@ -55,9 +58,10 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var rootLayout: FrameLayout
     private var webView: WebView? = null
+    private lateinit var appConfig: AppConfig
     private lateinit var watchdog: WatchdogStateMachine
     private lateinit var dataCache: DataCache
-    private val cornerHold = CornerHoldController(BuildConfig.TIER2_PIN)
+    private lateinit var cornerHold: CornerHoldController
     private var activeDialog: AlertDialog? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var voiceListening = false
@@ -112,7 +116,10 @@ class MainActivity : Activity() {
         setShowWhenLocked(true)
         setTurnScreenOn(true)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        appConfig = AppConfig.load(this)
+        cornerHold = CornerHoldController(appConfig.tier2Pin)
         AdminReceiver.applyDeviceOwnerPolicies(this)
+        handleDeviceOwnerIntent(intent)
         try { startLockTask() } catch (_: Throwable) {}
 
         watchdog = WatchdogStateMachine(File(filesDir, "state.json"))
@@ -128,6 +135,54 @@ class MainActivity : Activity() {
 
         loadActiveSlot()
         handler.postDelayed(tickRunnable, 1000L)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeviceOwnerIntent(intent)
+    }
+
+    /**
+     * One-shot Device Owner handover to the frozen `info.brage.dadboard.supervisor` installer app:
+     * - Preferred (zero-gap): `adb shell am start -n info.brage.dadboard/.MainActivity --es do_action transfer_ownership`
+     * - Fallback (PIN-guarded): `adb shell am start -n info.brage.dadboard/.MainActivity --es do_action clear_device_owner --es confirm_pin <PIN>`
+     */
+    private fun handleDeviceOwnerIntent(intent: Intent?) {
+        val action = intent?.getStringExtra("do_action") ?: return
+        val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        if (!dpm.isDeviceOwnerApp(packageName)) {
+            Log.i("DadboardDO", "Ignoring do_action=$action: $packageName is not Device Owner")
+            return
+        }
+        when (action) {
+            "transfer_ownership" -> {
+                val target = ComponentName(
+                    "info.brage.dadboard.supervisor",
+                    "info.brage.dadboard.supervisor.SupervisorAdminReceiver"
+                )
+                try {
+                    dpm.transferOwnership(AdminReceiver.component(this), target, null)
+                    Log.i("DadboardDO", "transferOwnership succeeded -> $target")
+                } catch (t: Throwable) {
+                    Log.e("DadboardDO", "transferOwnership failed: ${t.message}", t)
+                }
+            }
+            "clear_device_owner" -> {
+                val pin = intent.getStringExtra("confirm_pin") ?: ""
+                if (pin.isNotEmpty() && pin == appConfig.tier2Pin) {
+                    try {
+                        @Suppress("DEPRECATION")
+                        dpm.clearDeviceOwnerApp(packageName)
+                        Log.i("DadboardDO", "clearDeviceOwnerApp succeeded for $packageName")
+                    } catch (t: Throwable) {
+                        Log.e("DadboardDO", "clearDeviceOwnerApp failed: ${t.message}", t)
+                    }
+                } else {
+                    Log.w("DadboardDO", "clear_device_owner rejected: invalid confirm_pin")
+                }
+            }
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

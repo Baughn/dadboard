@@ -81,6 +81,7 @@ pub struct AppState {
     pub diag: Arc<DiagLog>,
     pub imap: Option<ImapConfig>,
     pub trigger_dir: Option<PathBuf>,
+    pub apk_dir: PathBuf,
     pub alerts: Arc<Mutex<AlertEngine>>,
     pub alert_sink: Arc<dyn AlertSink>,
     pub tablet_token: String,
@@ -154,6 +155,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/tablet/board", get(tablet_board))
         .route("/api/tablet/manifest", get(tablet_manifest))
         .route("/api/tablet/bundles/{seq}", get(tablet_bundle_zip))
+        .route("/api/tablet/apk/latest", get(tablet_apk_latest))
+        .route("/api/tablet/apk/{version_code}", get(tablet_apk_download))
         .route("/api/tablet/ack/{kind}/{id}", post(tablet_ack))
         .route("/api/tablet/chat", post(tablet_send_chat))
         .route("/api/tablet/tv/tune/{channel}", post(tablet_tv_tune))
@@ -383,6 +386,58 @@ async fn tablet_bundle_zip(
     Ok((
         [(header::CONTENT_TYPE, "application/zip")],
         bundle.zip_bytes,
+    )
+        .into_response())
+}
+
+#[derive(Serialize)]
+struct LatestApkResp {
+    version_code: u64,
+}
+
+async fn tablet_apk_latest(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<LatestApkResp>, StatusCode> {
+    check_tablet_auth(&headers, &state.tablet_token)?;
+    let entries = std::fs::read_dir(&state.apk_dir).map_err(|_| StatusCode::NOT_FOUND)?;
+    let mut best: Option<u64> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name_str.strip_suffix(".apk") else {
+            continue;
+        };
+        let Ok(code) = stem.parse::<u64>() else {
+            continue;
+        };
+        if code == 0 || name_str != format!("{code}.apk") {
+            continue;
+        }
+        if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+            best = Some(best.map_or(code, |prev| prev.max(code)));
+        }
+    }
+    let version_code = best.ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(LatestApkResp { version_code }))
+}
+
+async fn tablet_apk_download(
+    headers: HeaderMap,
+    Path(version_code): Path<u64>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, StatusCode> {
+    check_tablet_auth(&headers, &state.tablet_token)?;
+    if version_code == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let apk_path = state.apk_dir.join(format!("{version_code}.apk"));
+    let bytes = std::fs::read(&apk_path).map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/vnd.android.package-archive")],
+        bytes,
     )
         .into_response())
 }
@@ -1049,6 +1104,7 @@ mod tests {
             diag: Arc::new(DiagLog::new()),
             imap: None,
             trigger_dir: None,
+            apk_dir: PathBuf::from("/nonexistent-dadboard-apk-test-dir"),
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
             alert_sink: sink.clone(),
             tablet_token: "super-secret-tablet-token".into(),
@@ -1262,6 +1318,7 @@ mod tests {
             diag: Arc::new(DiagLog::new()),
             imap: None,
             trigger_dir: Some(tmp_dir.clone()),
+            apk_dir: PathBuf::from("/nonexistent-dadboard-apk-test-dir"),
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
             alert_sink: sink,
             tablet_token: "super-secret-tablet-token".into(),
@@ -1351,5 +1408,114 @@ mod tests {
         assert_eq!(snap.chat_messages.len(), 2);
         assert_eq!(snap.chat_messages[0].sender, "assistant");
         assert_eq!(snap.chat_messages[1].sender, "dad");
+    }
+
+    #[tokio::test]
+    async fn tablet_apk_endpoints_require_auth_and_serve_highest_version_code() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dadboard-apk-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let tv = Arc::new(TvController::new(Arc::new(DisabledAdbTransport)));
+        let (ws_tx, _) = broadcast::channel(16);
+        let tunnel = TunnelHub::new(ws_tx.clone());
+        let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let state = Arc::new(AppState {
+            db,
+            tv,
+            tunnel,
+            diag: Arc::new(DiagLog::new()),
+            imap: None,
+            trigger_dir: None,
+            apk_dir: tmp_dir.clone(),
+            alerts: Arc::new(Mutex::new(AlertEngine::new())),
+            alert_sink: sink,
+            tablet_token: "super-secret-tablet-token".into(),
+            family_contacts: vec![],
+            ws_tx,
+        });
+        let app = build_router(state);
+
+        // Unauthorized -> 401
+        let unauth = app
+            .clone()
+            .oneshot(Request::get("/api/tablet/apk/latest").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Empty directory -> 404
+        let empty = app
+            .clone()
+            .oneshot(
+                Request::get("/api/tablet/apk/latest")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-tablet-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::NOT_FOUND);
+
+        // Populate 3.apk, 5.apk, and non-matching files
+        std::fs::write(tmp_dir.join("3.apk"), b"apk-v3").unwrap();
+        std::fs::write(tmp_dir.join("5.apk"), b"apk-v5-bytes").unwrap();
+        std::fs::write(tmp_dir.join("99.apk.tmp"), b"ignore").unwrap();
+        std::fs::write(tmp_dir.join("latest.apk"), b"ignore").unwrap();
+        std::fs::write(tmp_dir.join("0.apk"), b"ignore").unwrap();
+
+        let latest = app
+            .clone()
+            .oneshot(
+                Request::get("/api/tablet/apk/latest")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-tablet-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(latest.status(), StatusCode::OK);
+        let latest_bytes = axum::body::to_bytes(latest.into_body(), 1024 * 1024).await.unwrap();
+        let latest_json: serde_json::Value = serde_json::from_slice(&latest_bytes).unwrap();
+        assert_eq!(latest_json["version_code"], 5);
+
+        // Download 5.apk
+        let dl = app
+            .clone()
+            .oneshot(
+                Request::get("/api/tablet/apk/5")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-tablet-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl.status(), StatusCode::OK);
+        assert_eq!(
+            dl.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/vnd.android.package-archive")
+        );
+        let dl_bytes = axum::body::to_bytes(dl.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(dl_bytes.as_ref(), b"apk-v5-bytes");
+
+        // Missing version -> 404
+        let missing = app
+            .oneshot(
+                Request::get("/api/tablet/apk/99")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-tablet-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
