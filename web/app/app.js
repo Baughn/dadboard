@@ -8,6 +8,7 @@
   var DEBOUNCE_MS = 400;
   var IDLE_OVERVIEW_MS = 90000;
   var IDLE_TV_MS = 60000;
+  var IDLE_CHAT_MS = 300000;
   var TV_LOCK_MS = 2500;
 
   var Core = window.DadboardCore;
@@ -21,6 +22,7 @@
       situations: [],
       events: [],
       messages: [],
+      chat_messages: [],
       tv_channels: [
         { number: 1, name: "NRK1", logo_key: "nrk1" },
         { number: 2, name: "NRK2", logo_key: "nrk2" },
@@ -31,7 +33,7 @@
     },
     online: true,
     lastSyncMs: Date.now(),
-    focusZone: null, // null = Overview; 'situations' | 'schedule' | 'messages' | 'tv'
+    focusZone: null, // null = Overview; 'situations' | 'schedule' | 'messages' | 'tv' | 'chat'
     focusPage: 0,
     tvStatus: { state: "live_tv" },
     tvLockedUntilMs: 0,
@@ -40,14 +42,21 @@
     tvTuningEscape: false,
     lastTapMs: 0,
     idleTimer: null,
-    nightAwakeUntilMs: 0
+    nightAwakeUntilMs: 0,
+    chatDraft: "",
+    chatSending: false,
+    chatOptimistic: null,
+    chatNotice: null,
+    voiceAvailable: false,
+    voiceListening: false
   };
 
   var ZONE_TITLES = {
     situations: "Pågående & Viktig",
     schedule: "I dag & Uken",
     messages: "Meldinger & E-post",
-    tv: "TV"
+    tv: "TV",
+    chat: "Spør hjelperen"
   };
 
   function bridge() {
@@ -65,14 +74,25 @@
     return true;
   }
 
+  function stopVoiceIfActive() {
+    if (!state.voiceListening) return;
+    state.voiceListening = false;
+    if (bridge() && typeof bridge().stopVoice === "function") {
+      try { bridge().stopVoice(); } catch (_) {}
+    }
+  }
+
   function resetIdleTimer() {
     if (state.idleTimer) {
       clearTimeout(state.idleTimer);
       state.idleTimer = null;
     }
     if (state.focusZone) {
-      var timeoutMs = state.focusZone === "tv" ? IDLE_TV_MS : IDLE_OVERVIEW_MS;
+      var timeoutMs = state.focusZone === "tv"
+        ? IDLE_TV_MS
+        : (state.focusZone === "chat" ? IDLE_CHAT_MS : IDLE_OVERVIEW_MS);
       state.idleTimer = setTimeout(function () {
+        stopVoiceIfActive();
         state.focusZone = null;
         state.focusPage = 0;
         renderAll();
@@ -110,6 +130,9 @@
     }
     if (bridge() && typeof bridge().setNightDim === "function") {
       try { bridge().setNightDim(shouldDim); } catch (_) {}
+    }
+    if (state.focusZone === "chat") {
+      refreshChatStatusDom();
     }
   }
 
@@ -230,6 +253,152 @@
     );
   }
 
+  function effectiveChatMessages() {
+    var list = (state.board.chat_messages || []).slice();
+    if (state.chatOptimistic) {
+      var dup = list.length > 0 && list[0].sender === "dad" && list[0].body === state.chatOptimistic.body;
+      if (!dup) {
+        list.unshift(state.chatOptimistic);
+      }
+    }
+    return list;
+  }
+
+  function renderChatStatusHtml() {
+    if (state.voiceListening) {
+      return '<div class="chat-banner is-ok">Lytter… snakk rolig nå (TV-en er dempet).</div>';
+    }
+    if (state.chatNotice) {
+      return '<div class="chat-banner">' + Core.escapeHtml(state.chatNotice) + '</div>';
+    }
+    var list = effectiveChatMessages();
+    var copy = Core.chatWaitingCopy(list[0], Date.now(), state.chatSending);
+    if (copy) {
+      return '<div class="chat-banner">' + Core.escapeHtml(copy) + '</div>';
+    }
+    return "";
+  }
+
+  function refreshChatStatusDom() {
+    var statusEl = document.getElementById("chat-status");
+    if (statusEl) {
+      statusEl.innerHTML = renderChatStatusHtml();
+    }
+  }
+
+  function renderChatHistoryHtml(page) {
+    var list = effectiveChatMessages();
+    if (!list.length) {
+      return '<div class="empty-calm">Skriv eller snakk i feltet over for å legge inn en avtale eller stille et spørsmål.</div>';
+    }
+    var pageSize = 3;
+    var nowMs = Date.now();
+    var start = (page || 0) * pageSize;
+    var slice = list.slice(start, start + pageSize);
+    var rows = slice.map(function (m) {
+      if (typeof m.body !== "string") {
+        throw new Error("invalid chat message");
+      }
+      var isDad = m.sender === "dad";
+      var who = isDad ? "Du" : "Hjelper";
+      var when = Core.formatChatTime(m.created_at, nowMs);
+      return (
+        '<div class="chat-bubble ' + (isDad ? "chat-bubble-dad" : "chat-bubble-assistant") + '">' +
+          '<div class="chat-meta"><span>' + who + '</span><span>' + Core.escapeHtml(when) + '</span></div>' +
+          '<div class="chat-body">' + Core.escapeHtml(m.body) + '</div>' +
+        '</div>'
+      );
+    }).join("");
+    return rows + renderPager(list.length, pageSize);
+  }
+
+  function renderChatFullHtml(page) {
+    var canChat = Boolean(bridge() && typeof bridge().sendChat === "function");
+    var voiceBtn = (canChat && state.voiceAvailable && typeof bridge().startVoice === "function")
+      ? '<button id="chat-voice-btn" class="btn-chat-voice' + (state.voiceListening ? " is-listening" : "") + '" data-chat-voice="1" type="button">' +
+          (state.voiceListening ? "⏹ Stopp" : "🎤 Snakk") +
+        '</button>'
+      : "";
+    var sendDisabled = (!canChat || state.chatSending || !state.chatDraft.trim()) ? " disabled" : "";
+    var composerHtml = canChat
+      ? (
+        '<div id="chat-composer" class="chat-composer">' +
+          '<input id="chat-input" class="chat-input" type="text" placeholder="Skriv her, f.eks. Legg til legetime torsdag kl. 14…" value="' + Core.escapeHtml(state.chatDraft) + '" />' +
+          voiceBtn +
+          '<button id="chat-send-btn" class="btn-chat-send" data-chat-send="1"' + sendDisabled + ' type="button">Send</button>' +
+        '</div>' +
+        '<div class="chat-chips">' +
+          '<button class="chat-chip" data-chat-chip="Legg til i kalenderen: " type="button">📅 Legg til avtale</button>' +
+          '<button class="chat-chip" data-chat-chip="Når skjer neste reise?" type="button">✈️ Neste reise</button>' +
+          '<button class="chat-chip" data-chat-chip="Gi beskjed til Svein: " type="button">💬 Beskjed til Svein</button>' +
+        '</div>'
+      )
+      : '<div id="chat-composer" class="chat-banner">Oppdatering av tavlen trengs før du kan skrive meldinger her.</div>';
+
+    return (
+      composerHtml +
+      '<div id="chat-status" class="chat-status">' + renderChatStatusHtml() + '</div>' +
+      '<div id="chat-history" class="chat-history">' + renderChatHistoryHtml(page) + '</div>'
+    );
+  }
+
+  function syncChatInPlace() {
+    var statusEl = document.getElementById("chat-status");
+    var histEl = document.getElementById("chat-history");
+    if (!statusEl || !histEl) return false;
+    try {
+      statusEl.innerHTML = renderChatStatusHtml();
+      histEl.innerHTML = renderChatHistoryHtml(state.focusPage);
+      var sendBtn = document.getElementById("chat-send-btn");
+      if (sendBtn) {
+        sendBtn.disabled = state.chatSending || !state.chatDraft.trim();
+      }
+      var voiceBtn = document.getElementById("chat-voice-btn");
+      if (voiceBtn) {
+        voiceBtn.classList.toggle("is-listening", state.voiceListening);
+        voiceBtn.textContent = state.voiceListening ? "⏹ Stopp" : "🎤 Snakk";
+      }
+      return true;
+    } catch (_) {
+      histEl.innerHTML = '<div class="empty-calm">Kunne ikke vise samtalen akkurat nå.</div>';
+      return false;
+    }
+  }
+
+  function submitChat() {
+    var inputEl = document.getElementById("chat-input");
+    var text = (inputEl ? inputEl.value : state.chatDraft).trim();
+    if (!text || state.chatSending) return;
+    stopVoiceIfActive();
+    if (!bridge() || typeof bridge().sendChat !== "function") {
+      state.chatNotice = "Oppdatering av tavlen trengs før du kan sende meldinger.";
+      syncChatInPlace();
+      return;
+    }
+    state.chatSending = true;
+    state.chatNotice = null;
+    state.chatDraft = "";
+    state.focusPage = 0;
+    state.chatOptimistic = {
+      id: -Date.now(),
+      sender: "dad",
+      body: text,
+      created_at: Math.floor(Date.now() / 1000)
+    };
+    if (inputEl) {
+      inputEl.value = "";
+    }
+    syncChatInPlace();
+    try {
+      bridge().sendChat(text);
+    } catch (_) {
+      state.chatSending = false;
+      state.chatOptimistic = null;
+      state.chatNotice = "Kunne ikke sende akkurat nå — prøv igjen om litt.";
+      syncChatInPlace();
+    }
+  }
+
   function renderPager(totalItems, pageSize) {
     var totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
     if (totalPages <= 1) return "";
@@ -268,6 +437,9 @@
       document.querySelectorAll(".rail-tab").forEach(function (btn) {
         btn.classList.toggle("active", btn.getAttribute("data-focus") === state.focusZone);
       });
+      if (state.focusZone === "chat" && document.getElementById("chat-composer")) {
+        return syncChatInPlace();
+      }
       var okFocus = renderBoundary("focus-content", function () {
         if (state.focusZone === "situations") {
           return renderSituationsHtml(2, state.focusPage) + renderPager((state.board.situations || []).length, 2);
@@ -277,6 +449,9 @@
         }
         if (state.focusZone === "messages") {
           return renderMessagesHtml(2, state.focusPage, true) + renderPager((state.board.messages || []).length, 2);
+        }
+        if (state.focusZone === "chat") {
+          return renderChatFullHtml(state.focusPage);
         }
         return renderTvHtml();
       });
@@ -333,6 +508,28 @@
   document.addEventListener("pointerdown", markPressed, { passive: true });
   document.addEventListener("touchstart", markPressed, { passive: true });
 
+  document.addEventListener("input", function (ev) {
+    if (ev.target && ev.target.id === "chat-input") {
+      state.chatDraft = ev.target.value || "";
+      state.chatNotice = null;
+      resetIdleTimer();
+      var sendBtn = document.getElementById("chat-send-btn");
+      if (sendBtn) {
+        sendBtn.disabled = state.chatSending || !state.chatDraft.trim();
+      }
+    }
+  });
+
+  document.addEventListener("keydown", function (ev) {
+    if (ev.target && ev.target.id === "chat-input") {
+      resetIdleTimer();
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        submitChat();
+      }
+    }
+  });
+
   document.addEventListener("click", function (ev) {
     if (ev.target && ev.target.id === "night-dim") {
       // Tap-to-wake during night mode for 2 minutes
@@ -345,6 +542,7 @@
     if (!debouncedTap()) return;
 
     if (target.id === "btn-back-overview") {
+      stopVoiceIfActive();
       setTimeout(function () {
         state.focusZone = null;
         state.focusPage = 0;
@@ -355,6 +553,7 @@
     }
     var focus = target.getAttribute("data-focus");
     if (focus) {
+      if (focus !== "chat") stopVoiceIfActive();
       setTimeout(function () {
         state.focusZone = focus;
         state.focusPage = 0;
@@ -367,6 +566,41 @@
     if (delta) {
       state.focusPage = Math.max(0, state.focusPage + Number(delta));
       renderAll();
+      return;
+    }
+    if (target.getAttribute("data-chat-send")) {
+      submitChat();
+      return;
+    }
+    if (target.getAttribute("data-chat-voice")) {
+      if (state.voiceListening) {
+        stopVoiceIfActive();
+        state.chatNotice = null;
+        syncChatInPlace();
+      } else if (bridge() && typeof bridge().startVoice === "function") {
+        state.voiceListening = true;
+        state.chatNotice = null;
+        syncChatInPlace();
+        try {
+          bridge().startVoice();
+        } catch (_) {
+          state.voiceListening = false;
+          state.chatNotice = "Kunne ikke starte mikrofonen akkurat nå.";
+          syncChatInPlace();
+        }
+      }
+      return;
+    }
+    var chipText = target.getAttribute("data-chat-chip");
+    if (chipText) {
+      state.chatDraft = chipText;
+      state.chatNotice = null;
+      var inputEl = document.getElementById("chat-input");
+      if (inputEl) {
+        inputEl.value = chipText;
+        if (typeof inputEl.focus === "function") inputEl.focus();
+      }
+      syncChatInPlace();
       return;
     }
     var ackKind = target.getAttribute("data-ack-kind");
@@ -407,6 +641,16 @@
       }
       var prevBoard = state.board;
       state.board = parsed;
+      if (!Array.isArray(state.board.chat_messages)) {
+        state.board.chat_messages = [];
+      }
+      if (state.chatOptimistic && state.board.chat_messages.length > 0) {
+        var top = state.board.chat_messages[0];
+        if (top.sender === "assistant" || top.body === state.chatOptimistic.body) {
+          state.chatOptimistic = null;
+          state.chatSending = false;
+        }
+      }
       state.lastSyncMs = Date.now();
       var allClean = renderAll();
       if (allClean) {
@@ -418,6 +662,60 @@
         // One or more quadrants failed to render cleanly -> do NOT overwrite last_good_data.json
         state.board = prevBoard;
         return false;
+      }
+    },
+    onChatSendResult: function (ok) {
+      state.chatSending = false;
+      if (!ok) {
+        if (state.chatOptimistic && state.chatOptimistic.body && !state.chatDraft) {
+          state.chatDraft = state.chatOptimistic.body;
+          var inputEl = document.getElementById("chat-input");
+          if (inputEl) inputEl.value = state.chatDraft;
+        }
+        state.chatOptimistic = null;
+        state.chatNotice = "Venter på nett — prøv å sende igjen om litt.";
+      }
+      if (state.focusZone === "chat") {
+        syncChatInPlace();
+      }
+    },
+    setVoiceAvailable: function (avail) {
+      state.voiceAvailable = Boolean(avail);
+      if (state.focusZone === "chat") {
+        var el = document.getElementById("focus-content");
+        if (el) el.innerHTML = renderChatFullHtml(state.focusPage);
+      }
+    },
+    onVoicePartial: function (text) {
+      if (typeof text !== "string") return;
+      state.chatDraft = text;
+      resetIdleTimer();
+      var inputEl = document.getElementById("chat-input");
+      if (inputEl) inputEl.value = text;
+      var sendBtn = document.getElementById("chat-send-btn");
+      if (sendBtn) sendBtn.disabled = state.chatSending || !text.trim();
+    },
+    onVoiceResult: function (text) {
+      state.voiceListening = false;
+      if (typeof text === "string" && text.trim()) {
+        state.chatDraft = text.trim();
+        state.chatNotice = "Hørte deg! Trykk Send hvis teksten ser riktig ut.";
+        var inputEl = document.getElementById("chat-input");
+        if (inputEl) inputEl.value = state.chatDraft;
+      } else {
+        state.chatNotice = "Hørte ikke noe tydelig — prøv igjen eller skriv i feltet.";
+      }
+      resetIdleTimer();
+      if (state.focusZone === "chat") {
+        syncChatInPlace();
+      }
+    },
+    onVoiceError: function () {
+      state.voiceListening = false;
+      state.chatNotice = "Hørte ikke helt — prøv igjen eller skriv i feltet.";
+      resetIdleTimer();
+      if (state.focusZone === "chat") {
+        syncChatInPlace();
       }
     },
     setOnline: function (isOnline) {
@@ -436,6 +734,10 @@
       return state;
     }
   };
+
+  if (bridge() && typeof bridge().isVoiceAvailable === "function") {
+    try { state.voiceAvailable = Boolean(bridge().isVoiceAvailable()); } catch (_) {}
+  }
 
   renderAll();
   setInterval(renderClockAndNight, 5000);

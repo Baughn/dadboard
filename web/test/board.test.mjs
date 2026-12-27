@@ -85,6 +85,31 @@ test("app.js HTML has zero external CDN dependencies and obeys >=64px / >=80px C
   assert.match(css, /\.tv-escape\s*\{[^}]*min-height:\s*(6[4-9]|7[0-9]|8[0-9])px/);
   assert.match(css, /\.rail-tab\s*\{[^}]*min-height:\s*8[0-9]px/);
   assert.match(css, /\.btn-ack\s*\{[^}]*min-height:\s*6[4-9]px/);
+  assert.match(css, /\.btn-chat-top\s*\{[^}]*min-height:\s*6[4-9]px/);
+  assert.match(css, /\.btn-chat-send\s*\{[^}]*min-height:\s*6[4-9]px/);
+  assert.match(css, /\.btn-chat-voice\s*\{[^}]*min-height:\s*6[4-9]px/);
+  assert.match(css, /input,\s*textarea\s*\{[^}]*user-select:\s*text/);
+});
+
+test("chatWaitingCopy transitions calmly after 2 minutes and handles clock skew", () => {
+  const nowSec = Math.floor(Date.UTC(2026, 11, 27, 15, 0, 0) / 1000);
+  const nowMs = nowSec * 1000;
+  assert.equal(Core.chatWaitingCopy(null, nowMs, false), null);
+  assert.equal(Core.chatWaitingCopy({ sender: "assistant", created_at: nowSec }, nowMs, false), null);
+  assert.equal(Core.chatWaitingCopy(null, nowMs, true), "Sender meldingen…");
+  assert.equal(
+    Core.chatWaitingCopy({ sender: "dad", created_at: nowSec - 30 }, nowMs, false),
+    "Hjelperen tenker og svarer straks…"
+  );
+  assert.equal(
+    Core.chatWaitingCopy({ sender: "dad", created_at: nowSec - 125 }, nowMs, false),
+    "Meldingen er lagret, svaret kommer litt senere."
+  );
+  // Untrusted RTC falls back calmly to short waiting copy rather than negative/bogus elapsed time
+  assert.equal(
+    Core.chatWaitingCopy({ sender: "dad", created_at: nowSec - 500 }, Date.UTC(2020, 0, 1), false),
+    "Hjelperen tenker og svarer straks…"
+  );
 });
 
 test("two-phase JSON commit and per-quadrant error boundary in simulated DOM", () => {

@@ -93,6 +93,14 @@ pub struct TvChannel {
     pub logo_key: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: i64,
+    pub sender: String, // "dad" | "assistant"
+    pub body: String,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoardSnapshot {
     pub generated_at: i64,
@@ -105,6 +113,8 @@ pub struct BoardSnapshot {
     pub messages: Vec<BoardMessage>,
     pub tv_channels: Vec<TvChannel>,
     pub family_contacts: Vec<FamilyContact>,
+    #[serde(default)]
+    pub chat_messages: Vec<ChatMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,6 +209,13 @@ impl Database {
             CREATE TABLE IF NOT EXISTS dismissed_emails (
                 external_id TEXT PRIMARY KEY,
                 dismissed_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender TEXT NOT NULL CHECK(sender IN ('dad', 'assistant')),
+                body TEXT NOT NULL,
+                created_at INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS allowed_senders (
@@ -614,6 +631,57 @@ impl Database {
         Ok(rows)
     }
 
+    pub fn create_chat_message(&self, sender: &str, body: &str, now: i64) -> Result<ChatMessage> {
+        if sender != "dad" && sender != "assistant" {
+            bail!("invalid chat sender: {sender}");
+        }
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            bail!("chat message body cannot be empty");
+        }
+        if trimmed.chars().count() > 4000 {
+            bail!("chat message too long (max 4000 chars)");
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chat_messages (sender, body, created_at) VALUES (?1, ?2, ?3)",
+            params![sender, trimmed, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(ChatMessage {
+            id,
+            sender: sender.to_string(),
+            body: trimmed.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_chat_messages(&self, limit: i64) -> Result<Vec<ChatMessage>> {
+        let lim = limit.clamp(1, 200);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, sender, body, created_at
+             FROM chat_messages ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![lim], |r| {
+                Ok(ChatMessage {
+                    id: r.get(0)?,
+                    sender: r.get(1)?,
+                    body: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_chat_message(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute("DELETE FROM chat_messages WHERE id = ?1", params![id])?;
+        Ok(rows > 0)
+    }
+
     /// Records Dad tapping `✓ Fint, har sett det` on a situation or message.
     pub fn ack_item(&self, kind: &str, id: i64, now: i64) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
@@ -720,6 +788,21 @@ impl Database {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
+        let mut chat_stmt = conn.prepare(
+            "SELECT id, sender, body, created_at
+             FROM chat_messages ORDER BY id DESC LIMIT 30",
+        )?;
+        let chat_messages = chat_stmt
+            .query_map([], |r| {
+                Ok(ChatMessage {
+                    id: r.get(0)?,
+                    sender: r.get(1)?,
+                    body: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
         let mut snap = BoardSnapshot {
             generated_at: now,
             content_hash: String::new(),
@@ -731,8 +814,15 @@ impl Database {
             messages,
             tv_channels,
             family_contacts: contacts,
+            chat_messages,
         };
-        let payload_for_hash = serde_json::to_vec(&(&snap.situations, &snap.events, &snap.messages, &snap.tv_channels))?;
+        let payload_for_hash = serde_json::to_vec(&(
+            &snap.situations,
+            &snap.events,
+            &snap.messages,
+            &snap.tv_channels,
+            &snap.chat_messages,
+        ))?;
         snap.content_hash = hex::encode(Sha256::digest(&payload_for_hash));
         Ok(snap)
     }

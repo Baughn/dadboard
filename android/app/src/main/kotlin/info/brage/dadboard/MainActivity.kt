@@ -1,5 +1,6 @@
 package info.brage.dadboard
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
@@ -7,12 +8,16 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.text.InputType
 import android.util.Base64
 import android.view.Gravity
@@ -54,6 +59,8 @@ class MainActivity : Activity() {
     private lateinit var dataCache: DataCache
     private val cornerHold = CornerHoldController(BuildConfig.TIER2_PIN)
     private var activeDialog: AlertDialog? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var voiceListening = false
 
     private val opsReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -79,6 +86,10 @@ class MainActivity : Activity() {
                 "tv_status" -> {
                     val json = intent.getStringExtra("json") ?: return
                     webView?.evaluateJavascript("window.DadboardApp && window.DadboardApp.setTvStatus($json);", null)
+                }
+                "chat_result" -> {
+                    val ok = intent.getBooleanExtra("ok", false)
+                    webView?.evaluateJavascript("window.DadboardApp && window.DadboardApp.onChatSendResult($ok);", null)
                 }
                 "request_screenshot" -> capturePixelCopy()
             }
@@ -132,10 +143,103 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onPause() {
+        stopVoiceRecognition()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        stopVoiceRecognition()
+        try { speechRecognizer?.destroy() } catch (_: Throwable) {}
+        speechRecognizer = null
         handler.removeCallbacks(tickRunnable)
         unregisterReceiver(opsReceiver)
         super.onDestroy()
+    }
+
+    private fun notifyTvMute(muted: Boolean) {
+        sendToOps(Intent(ACTION_UI_TO_OPS).apply {
+            putExtra("event", "tv_mute")
+            putExtra("muted", muted)
+        })
+    }
+
+    private fun startVoiceRecognition() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            webView?.evaluateJavascript("window.DadboardApp && window.DadboardApp.onVoiceError('unavailable');", null)
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
+            webView?.evaluateJavascript("window.DadboardApp && window.DadboardApp.onVoiceError('permission');", null)
+            return
+        }
+        stopVoiceRecognition()
+        try {
+            val sr = speechRecognizer ?: SpeechRecognizer.createSpeechRecognizer(this).also { speechRecognizer = it }
+            sr.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                    if (!text.isNullOrBlank()) {
+                        val quoted = org.json.JSONObject.quote(text)
+                        webView?.evaluateJavascript("window.DadboardApp && window.DadboardApp.onVoicePartial($quoted);", null)
+                    }
+                }
+                override fun onResults(results: Bundle?) {
+                    finishVoiceState()
+                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                    val quoted = org.json.JSONObject.quote(text)
+                    webView?.evaluateJavascript("window.DadboardApp && window.DadboardApp.onVoiceResult($quoted);", null)
+                }
+                override fun onError(error: Int) {
+                    finishVoiceState()
+                    webView?.evaluateJavascript("window.DadboardApp && window.DadboardApp.onVoiceError($error);", null)
+                }
+            })
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "nb-NO")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "nb-NO")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
+            voiceListening = true
+            notifyTvMute(true)
+            handler.postDelayed({
+                if (voiceListening) {
+                    try {
+                        sr.startListening(intent)
+                    } catch (_: Throwable) {
+                        finishVoiceState()
+                        webView?.evaluateJavascript("window.DadboardApp && window.DadboardApp.onVoiceError('exception');", null)
+                    }
+                }
+            }, 350L)
+        } catch (_: Throwable) {
+            finishVoiceState()
+            webView?.evaluateJavascript("window.DadboardApp && window.DadboardApp.onVoiceError('exception');", null)
+        }
+    }
+
+    private fun finishVoiceState() {
+        if (voiceListening) {
+            voiceListening = false
+            notifyTvMute(false)
+        }
+    }
+
+    private fun stopVoiceRecognition() {
+        finishVoiceState()
+        try {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
+        } catch (_: Throwable) {}
     }
 
     private fun addCornerHoldHotspot() {
@@ -361,6 +465,21 @@ class MainActivity : Activity() {
         }
         @JavascriptInterface fun onUserTap() {
             sendToOps(Intent(ACTION_UI_TO_OPS).apply { putExtra("event", "tap_activity") })
+        }
+        @JavascriptInterface fun sendChat(text: String) {
+            sendToOps(Intent(ACTION_UI_TO_OPS).apply {
+                putExtra("event", "send_chat")
+                putExtra("text", text)
+            })
+        }
+        @JavascriptInterface fun isVoiceAvailable(): Boolean {
+            return SpeechRecognizer.isRecognitionAvailable(this@MainActivity)
+        }
+        @JavascriptInterface fun startVoice() {
+            handler.post { startVoiceRecognition() }
+        }
+        @JavascriptInterface fun stopVoice() {
+            handler.post { stopVoiceRecognition() }
         }
         @JavascriptInterface fun setNightDim(dim: Boolean) {
             handler.post {

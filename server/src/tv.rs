@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 pub const ALTIBOX_DEFAULT_VOLUME: u8 = 6;
 pub const TV_COOLDOWN: Duration = Duration::from_millis(2500);
 pub const ADB_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+pub const VOICE_MUTE_AUTO_UNMUTE: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -123,12 +124,20 @@ impl AdbTransport for DisabledAdbTransport {
     }
 }
 
+#[derive(Default)]
+struct VoiceMuteState {
+    muted: bool,
+    generation: u64,
+}
+
 pub struct TvController {
     transport: Arc<dyn AdbTransport>,
     action_lock: Mutex<Option<Instant>>,
+    voice_mute: Arc<Mutex<VoiceMuteState>>,
     cooldown: Duration,
     escape_delay: Duration,
     wake_delay: Duration,
+    mute_safety_timeout: Duration,
 }
 
 impl TvController {
@@ -136,9 +145,11 @@ impl TvController {
         Self {
             transport,
             action_lock: Mutex::new(None),
+            voice_mute: Arc::new(Mutex::new(VoiceMuteState::default())),
             cooldown: TV_COOLDOWN,
             escape_delay: Duration::from_millis(1200),
             wake_delay: Duration::from_millis(2200),
+            mute_safety_timeout: VOICE_MUTE_AUTO_UNMUTE,
         }
     }
 
@@ -151,9 +162,11 @@ impl TvController {
         Self {
             transport,
             action_lock: Mutex::new(None),
+            voice_mute: Arc::new(Mutex::new(VoiceMuteState::default())),
             cooldown,
             escape_delay,
             wake_delay: Duration::from_millis(0),
+            mute_safety_timeout: Duration::from_secs(60),
         }
     }
 
@@ -236,6 +249,76 @@ impl TvController {
 
     pub async fn reset_connection(&self) -> Result<()> {
         self.transport.reset_connection().await
+    }
+
+    /// Temporarily mutes/unmutes the TV during voice recognition on the tablet.
+    /// - Idempotent: tracks whether Dadboard itself muted the TV so a stray unmute
+    ///   never toggles an already-unmuted TV into silence.
+    /// - Standby-safe: refuses to mute (and avoids waking) a sleeping TV box.
+    /// - Safety net: automatically unmutes after `mute_safety_timeout` (45s) if the
+    ///   tablet drops Wi-Fi or crashes mid-dictation.
+    pub async fn set_voice_mute(&self, muted: bool) -> Result<bool> {
+        let mut st = self.voice_mute.lock().await;
+        if st.muted == muted {
+            return Ok(st.muted);
+        }
+
+        if muted {
+            if let Ok(power) = self
+                .transport
+                .shell("dumpsys power | grep mWakefulness=")
+                .await
+            {
+                if power.contains("Asleep") || power.contains("Dozing") {
+                    return Ok(false);
+                }
+            }
+            self.transport
+                .shell("input keyevent KEYCODE_VOLUME_MUTE")
+                .await
+                .context("send KEYCODE_VOLUME_MUTE (mute)")?;
+            let _ = self
+                .transport
+                .shell("cmd media_session volume --stream 3 --set 0")
+                .await;
+            st.muted = true;
+            st.generation = st.generation.wrapping_add(1);
+            let my_gen = st.generation;
+            let state_ref = self.voice_mute.clone();
+            let transport_ref = self.transport.clone();
+            let timeout = self.mute_safety_timeout;
+            tokio::spawn(async move {
+                tokio::time::sleep(timeout).await;
+                let mut guard = state_ref.lock().await;
+                if guard.muted && guard.generation == my_gen {
+                    guard.muted = false;
+                    guard.generation = guard.generation.wrapping_add(1);
+                    let _ = transport_ref
+                        .shell(&format!(
+                            "cmd media_session volume --stream 3 --set {ALTIBOX_DEFAULT_VOLUME}"
+                        ))
+                        .await;
+                    let _ = transport_ref
+                        .shell("input keyevent KEYCODE_VOLUME_MUTE")
+                        .await;
+                }
+            });
+            Ok(true)
+        } else {
+            st.muted = false;
+            st.generation = st.generation.wrapping_add(1);
+            let _ = self
+                .transport
+                .shell(&format!(
+                    "cmd media_session volume --stream 3 --set {ALTIBOX_DEFAULT_VOLUME}"
+                ))
+                .await;
+            self.transport
+                .shell("input keyevent KEYCODE_VOLUME_MUTE")
+                .await
+                .context("send KEYCODE_VOLUME_MUTE (unmute)")?;
+            Ok(false)
+        }
     }
 
     pub async fn status(&self) -> TvStatus {
@@ -441,5 +524,41 @@ mod tests {
         *mock.fail.lock().unwrap() = true;
         let ctrl = TvController::with_timings(mock, Duration::from_millis(0), Duration::from_millis(0));
         assert!(matches!(ctrl.status().await, TvStatus::Unreachable { .. }));
+    }
+
+    #[tokio::test]
+    async fn voice_mute_is_idempotent_and_restores_volume() {
+        let mock = Arc::new(MockAdb::new(
+            "topResumedActivity=ActivityRecord{1 u0 no.altibox.stb/.MainActivity t1}",
+        ));
+        let ctrl = TvController::with_timings(
+            mock.clone(),
+            Duration::from_millis(0),
+            Duration::from_millis(0),
+        );
+
+        // Unmute when not muted -> no-op
+        assert_eq!(ctrl.set_voice_mute(false).await.unwrap(), false);
+        assert!(mock.commands.lock().unwrap().is_empty());
+
+        // Mute once -> sends wakefulness check, KEYCODE_VOLUME_MUTE, and stream 3 set 0
+        assert_eq!(ctrl.set_voice_mute(true).await.unwrap(), true);
+        let after_first = mock.commands.lock().unwrap().len();
+        assert_eq!(after_first, 3);
+
+        // Second mute is idempotent -> no duplicate toggle
+        assert_eq!(ctrl.set_voice_mute(true).await.unwrap(), true);
+        assert_eq!(mock.commands.lock().unwrap().len(), after_first);
+
+        // Unmute -> restores stream 3 volume 6 and toggles mute back off
+        assert_eq!(ctrl.set_voice_mute(false).await.unwrap(), false);
+        let cmds = mock.commands.lock().unwrap().clone();
+        assert_eq!(cmds.len(), 5);
+        assert!(cmds[3].contains("--set 6"));
+        assert_eq!(cmds[4], "input keyevent KEYCODE_VOLUME_MUTE");
+
+        // Second unmute -> no-op
+        assert_eq!(ctrl.set_voice_mute(false).await.unwrap(), false);
+        assert_eq!(mock.commands.lock().unwrap().len(), 5);
     }
 }

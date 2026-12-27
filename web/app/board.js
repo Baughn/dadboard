@@ -89,6 +89,34 @@
     });
   }
 
+  function formatChatTime(epochSec, nowMs) {
+    if (typeof epochSec !== "number" || !Number.isFinite(epochSec)) return "";
+    if (!isClockTrusted(nowMs)) {
+      return formatLiteralDate(epochSec);
+    }
+    var msgDate = new Date(epochSec * 1000);
+    var now = new Date(nowMs);
+    var startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    var startOfMsgDay = new Date(msgDate.getFullYear(), msgDate.getMonth(), msgDate.getDate()).getTime();
+    var diffDays = Math.round((startOfMsgDay - startOfToday) / 86400000);
+    var hm = pad2(msgDate.getHours()) + ":" + pad2(msgDate.getMinutes());
+    if (diffDays === 0) return "I dag kl. " + hm;
+    if (diffDays === -1) return "I går kl. " + hm;
+    return formatLiteralDate(epochSec);
+  }
+
+  function chatWaitingCopy(latestMsg, nowMs, sending) {
+    if (sending) return "Sender meldingen…";
+    if (!latestMsg || latestMsg.sender !== "dad") return null;
+    if (isClockTrusted(nowMs) && typeof latestMsg.created_at === "number") {
+      var ageSec = Math.floor(nowMs / 1000) - latestMsg.created_at;
+      if (ageSec >= 120) {
+        return "Meldingen er lagret, svaret kommer litt senere.";
+      }
+    }
+    return "Hjelperen tenker og svarer straks…";
+  }
+
   var api = {
     BUILD_EPOCH_MS: BUILD_EPOCH_MS,
     isClockTrusted: isClockTrusted,
@@ -96,6 +124,8 @@
     formatClock: formatClock,
     formatLiteralDate: formatLiteralDate,
     formatEventWhen: formatEventWhen,
+    formatChatTime: formatChatTime,
+    chatWaitingCopy: chatWaitingCopy,
     isNightDimTime: isNightDimTime,
     validateBoardSnapshot: validateBoardSnapshot,
     formatTvStatus: formatTvStatus,

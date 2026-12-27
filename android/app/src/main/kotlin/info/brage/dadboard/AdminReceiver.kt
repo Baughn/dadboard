@@ -23,6 +23,14 @@ class AdminReceiver : DeviceAdminReceiver() {
             try {
                 dpm.setGlobalSetting(admin, Settings.Global.STAY_ON_WHILE_PLUGGED_IN, "3")
             } catch (_: Throwable) {}
+            try {
+                dpm.setPermissionGrantState(
+                    admin,
+                    ctx.packageName,
+                    android.Manifest.permission.RECORD_AUDIO,
+                    DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED
+                )
+            } catch (_: Throwable) {}
         }
     }
 

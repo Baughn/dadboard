@@ -112,6 +112,15 @@
         <button type="submit">Legg til tillatt avsender</button>
       </form>
     </section>
+
+    <section class="card">
+      <h2>Samtale fra tavlen (Pappa ↔ Hjelper)</h2>
+      <div id="chat-list"></div>
+      <form onsubmit="replyChat(event)">
+        <label>Svar til pappa på tavlen<textarea name="body" rows="2" placeholder="Skriv et rolig svar på norsk…" required></textarea></label>
+        <button type="submit">Send svar</button>
+      </form>
+    </section>
   </div>
 
   <script>
@@ -182,6 +191,15 @@
           <button class="secondary" onclick="delAllowedSender(${Number(a.id)})">Fjern</button>
         </div>
       `).join("") || '<div class="meta">Ingen tillatte avsendere ennå (alt går til manuell godkjenning)</div>';
+
+      document.getElementById("chat-list").innerHTML = ((data.board && data.board.chat_messages) || []).map(c => `
+        <div class="item">
+          <strong>${c.sender === "dad" ? "Pappa" : "Hjelper"}</strong>
+          <div>${escapeHtml(c.body)}</div>
+          <div class="meta">${escapeHtml(fmtTime(c.created_at))}</div>
+          <button class="secondary" onclick="delChat(${Number(c.id)})">Slett</button>
+        </div>
+      `).join("") || '<div class="meta">Ingen samtale ennå</div>';
     }
 
     function escapeHtml(s) {
@@ -278,6 +296,23 @@
 
     async function delAllowedSender(id) {
       await fetch("/api/family/allowed-senders/" + id, { method: "DELETE" });
+      load();
+    }
+
+    async function replyChat(ev) {
+      ev.preventDefault();
+      const f = ev.target;
+      await fetch("/api/family/chat/reply", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ body: f.body.value })
+      });
+      f.reset();
+      load();
+    }
+
+    async function delChat(id) {
+      await fetch("/api/family/chat/" + id, { method: "DELETE" });
       load();
     }
 

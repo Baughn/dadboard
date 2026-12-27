@@ -1,4 +1,6 @@
+use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
@@ -14,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast};
 
 use crate::alerts::{AlertEngine, AlertSink};
-use crate::db::{AllowedSender, Database, FamilyContact, NewEvent, NewMessage, NewSituation, ScheduleEvent};
+use crate::db::{
+    AllowedSender, ChatMessage, Database, FamilyContact, NewEvent, NewMessage, NewSituation,
+    ScheduleEvent,
+};
 use crate::diag::{DiagEntry, DiagLog};
 use crate::imap::{
     ImapConfig, ImapSearchRequest, ImapSearchResponse, poll_imap_once, search_imap_emails,
@@ -75,6 +80,7 @@ pub struct AppState {
     pub tunnel: Arc<TunnelHub>,
     pub diag: Arc<DiagLog>,
     pub imap: Option<ImapConfig>,
+    pub trigger_dir: Option<PathBuf>,
     pub alerts: Arc<Mutex<AlertEngine>>,
     pub alert_sink: Arc<dyn AlertSink>,
     pub tablet_token: String,
@@ -82,9 +88,35 @@ pub struct AppState {
     pub ws_tx: broadcast::Sender<ServerToTabletMsg>,
 }
 
+static TRIGGER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn write_agent_trigger(dir: &StdPath, source: &str, note: &str) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let payload = serde_json::json!({
+        "source": source,
+        "note": note,
+    })
+    .to_string();
+    let ts = Utc::now().timestamp_millis();
+    let seq = TRIGGER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{source}-{ts}-{seq}.json.tmp"));
+    let final_path = dir.join(format!("{source}-{ts}-{seq}.json"));
+    std::fs::write(&tmp, payload)?;
+    std::fs::rename(&tmp, &final_path)?;
+    Ok(())
+}
+
 impl AppState {
     pub fn notify_tablet(&self, msg: ServerToTabletMsg) {
         let _ = self.ws_tx.send(msg);
+    }
+
+    pub fn emit_trigger(&self, source: &str, note: &str) {
+        if let Some(dir) = &self.trigger_dir {
+            if let Err(err) = write_agent_trigger(dir, source, note) {
+                tracing::warn!(error = %err, %source, "Failed writing agent trigger");
+            }
+        }
     }
 }
 
@@ -102,6 +134,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/family/messages/{id}", delete(family_delete_message))
         .route("/api/family/messages/{id}/approve", post(family_approve_message))
         .route("/api/family/messages/{id}/summary", post(family_update_message_summary))
+        .route("/api/family/chat", get(family_list_chat))
+        .route("/api/family/chat/reply", post(family_reply_chat))
+        .route("/api/family/chat/{id}", delete(family_delete_chat))
         .route("/api/family/allowed-senders", post(family_add_allowed_sender))
         .route("/api/family/allowed-senders/{id}", delete(family_delete_allowed_sender))
         .route("/api/family/imap/poll", post(family_poll_imap_now))
@@ -120,8 +155,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/tablet/manifest", get(tablet_manifest))
         .route("/api/tablet/bundles/{seq}", get(tablet_bundle_zip))
         .route("/api/tablet/ack/{kind}/{id}", post(tablet_ack))
+        .route("/api/tablet/chat", post(tablet_send_chat))
         .route("/api/tablet/tv/tune/{channel}", post(tablet_tv_tune))
         .route("/api/tablet/tv/escape", post(tablet_tv_escape))
+        .route("/api/tablet/tv/mute", post(tablet_tv_mute))
         .route("/api/tablet/tv/status", get(tablet_tv_status))
         .with_state(state)
 }
@@ -419,6 +456,127 @@ async fn tablet_tv_status(
 ) -> Result<Json<crate::tv::TvStatus>, StatusCode> {
     check_tablet_auth(&headers, &state.tablet_token)?;
     Ok(Json(state.tv.status().await))
+}
+
+#[derive(Deserialize)]
+struct TabletChatReq {
+    text: String,
+}
+
+async fn tablet_send_chat(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TabletChatReq>,
+) -> Result<Json<ChatMessage>, (StatusCode, String)> {
+    check_tablet_auth(&headers, &state.tablet_token)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let trimmed = req.text.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty chat message".to_string()));
+    }
+    if trimmed.chars().count() > 2000 {
+        return Err((StatusCode::BAD_REQUEST, "chat message too long".to_string()));
+    }
+    let now = Utc::now().timestamp();
+    let _ = state.db.record_tap_activity(now);
+    let msg = state
+        .db
+        .create_chat_message("dad", trimmed, now)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.notify_tablet(ServerToTabletMsg::SyncNow);
+    state.diag.push(
+        "chat",
+        format!("tablet chat #{} received ({} chars)", msg.id, trimmed.chars().count()),
+    );
+    let note = format!(
+        "New tablet chat message #{} from Dad. Inspect GET /api/family/chat and reply via POST /api/family/chat/reply.",
+        msg.id
+    );
+    state.emit_trigger("tablet-chat", &note);
+    Ok(Json(msg))
+}
+
+#[derive(Deserialize)]
+struct TvMuteReq {
+    muted: bool,
+}
+
+#[derive(Serialize)]
+struct TvMuteResp {
+    muted: bool,
+}
+
+async fn tablet_tv_mute(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TvMuteReq>,
+) -> Result<Json<TvMuteResp>, StatusCode> {
+    check_tablet_auth(&headers, &state.tablet_token)?;
+    match state.tv.set_voice_mute(req.muted).await {
+        Ok(muted) => {
+            state.diag.push("tv", format!("voice mute -> {muted}"));
+            Ok(Json(TvMuteResp { muted }))
+        }
+        Err(e) => {
+            state.diag.push("tv", format!("voice mute({}) failed: {e}", req.muted));
+            Err(StatusCode::BAD_GATEWAY)
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct FamilyChatResp {
+    messages: Vec<ChatMessage>,
+    awaiting_reply: bool,
+}
+
+async fn family_list_chat(State(state): State<Arc<AppState>>) -> Result<Json<FamilyChatResp>, StatusCode> {
+    let messages = state
+        .db
+        .list_chat_messages(50)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let awaiting_reply = messages.first().is_some_and(|m| m.sender == "dad");
+    Ok(Json(FamilyChatResp {
+        messages,
+        awaiting_reply,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ChatReplyReq {
+    body: String,
+}
+
+async fn family_reply_chat(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ChatReplyReq>,
+) -> Result<Json<ChatMessage>, (StatusCode, String)> {
+    let now = Utc::now().timestamp();
+    let msg = state
+        .db
+        .create_chat_message("assistant", &req.body, now)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.notify_tablet(ServerToTabletMsg::SyncNow);
+    state
+        .diag
+        .push("chat", format!("assistant reply #{} sent", msg.id));
+    Ok(Json(msg))
+}
+
+async fn family_delete_chat(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+) -> Result<StatusCode, StatusCode> {
+    let deleted = state
+        .db
+        .delete_chat_message(id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if deleted {
+        state.notify_tablet(ServerToTabletMsg::SyncNow);
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
 }
 
 // --- Family Curation API ---
@@ -878,6 +1036,7 @@ mod tests {
             tunnel,
             diag: Arc::new(DiagLog::new()),
             imap: None,
+            trigger_dir: None,
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
             alert_sink: sink.clone(),
             tablet_token: "super-secret-tablet-token".into(),
@@ -1068,5 +1227,117 @@ mod tests {
         assert!(html.contains("escapeHtml(m.summary)"));
         assert!(html.contains("escapeHtml(m.sender)"));
         assert!(html.contains("escapeHtml(m.kind)"));
+        assert!(html.contains("escapeHtml(c.body)"));
+    }
+
+    #[tokio::test]
+    async fn tablet_chat_roundtrip_writes_trigger_and_updates_board_snapshot() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dadboard-chat-trigger-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let tv = Arc::new(TvController::new(Arc::new(DisabledAdbTransport)));
+        let (ws_tx, _) = broadcast::channel(16);
+        let tunnel = TunnelHub::new(ws_tx.clone());
+        let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let state = Arc::new(AppState {
+            db,
+            tv,
+            tunnel,
+            diag: Arc::new(DiagLog::new()),
+            imap: None,
+            trigger_dir: Some(tmp_dir.clone()),
+            alerts: Arc::new(Mutex::new(AlertEngine::new())),
+            alert_sink: sink,
+            tablet_token: "super-secret-tablet-token".into(),
+            family_contacts: vec![],
+            ws_tx,
+        });
+        let app = build_router(state);
+
+        // Unauthorized tablet chat -> 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::post("/api/tablet/chat")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"text":"Hei"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid tablet chat -> 200 + writes tablet-chat trigger without leaking body text
+        let send_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/tablet/chat")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-tablet-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"text":"Legg inn tannlege torsdag kl. 14"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(send_resp.status(), StatusCode::OK);
+
+        let entries: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let trig_json = std::fs::read_to_string(entries[0].path()).unwrap();
+        assert!(trig_json.contains(r#""source":"tablet-chat""#));
+        assert!(
+            !trig_json.contains("tannlege"),
+            "trigger spool note must not contain private chat text"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // GET /api/family/chat shows awaiting_reply = true
+        let list_resp = app
+            .clone()
+            .oneshot(Request::get("/api/family/chat").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap();
+        let list_val: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+        assert_eq!(list_val["awaiting_reply"], true);
+        assert_eq!(list_val["messages"][0]["sender"], "dad");
+
+        // Assistant replies via POST /api/family/chat/reply
+        let reply_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/family/chat/reply")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"body":"Det er ordnet! Tannlege torsdag kl. 14 er lagt i kalenderen."}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply_resp.status(), StatusCode::OK);
+
+        // Board snapshot includes newest-first chat_messages
+        let board_resp = app
+            .oneshot(
+                Request::get("/api/tablet/board")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-tablet-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(board_resp.status(), StatusCode::OK);
+        let board_bytes = axum::body::to_bytes(board_resp.into_body(), 1024 * 1024).await.unwrap();
+        let snap: crate::db::BoardSnapshot = serde_json::from_slice(&board_bytes).unwrap();
+        assert_eq!(snap.chat_messages.len(), 2);
+        assert_eq!(snap.chat_messages[0].sender, "assistant");
+        assert_eq!(snap.chat_messages[1].sender, "dad");
     }
 }

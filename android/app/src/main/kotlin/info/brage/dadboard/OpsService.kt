@@ -14,6 +14,7 @@ import android.util.Base64
 import info.brage.dadboard.core.BundleVerifier
 import info.brage.dadboard.core.TargetResolver
 import info.brage.dadboard.core.WatchdogStateMachine
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -103,6 +104,16 @@ class OpsService : Service() {
                 "tv_escape" -> io.execute {
                     val body = postEmpty("/api/tablet/tv/escape")
                     if (body != null) sendToUi("tv_status", "json", body)
+                }
+                "send_chat" -> io.execute {
+                    val text = intent.getStringExtra("text") ?: return@execute
+                    val ok = postJson("/api/tablet/chat", JSONObject().put("text", text).toString())
+                    sendToUi("chat_result", "ok", ok)
+                    if (ok) syncBoardNow()
+                }
+                "tv_mute" -> io.execute {
+                    val muted = intent.getBooleanExtra("muted", false)
+                    postJson("/api/tablet/tv/mute", JSONObject().put("muted", muted).toString())
                 }
             }
         }
@@ -372,6 +383,13 @@ class OpsService : Service() {
             if (resp.isSuccessful) resp.body?.string() else null
         }
     } catch (_: Throwable) { null }
+
+    private fun postJson(path: String, jsonBody: String): Boolean = try {
+        val body = jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType())
+        client.newCall(authedReq(path).post(body).build()).execute().use { resp ->
+            resp.isSuccessful
+        }
+    } catch (_: Throwable) { false }
 
     private fun sendToUi(cmd: String, key: String? = null, value: Any? = null) {
         val intent = Intent(MainActivity.ACTION_OPS_TO_UI).apply {
