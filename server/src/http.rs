@@ -72,6 +72,10 @@ pub enum TabletToServerMsg {
         stream_id: u64,
         error: Option<String>,
     },
+    OpsLog {
+        category: String,
+        message: String,
+    },
 }
 
 pub struct AppState {
@@ -316,6 +320,14 @@ async fn handle_tablet_ws(socket: WebSocket, state: Arc<AppState>) {
                             state.diag.push("tunnel", format!("stream #{stream_id} closed with error: {err}"));
                         }
                         state.tunnel.on_tablet_close(stream_id, error).await;
+                    }
+                    TabletToServerMsg::OpsLog { category, message } => {
+                        let cat: String = category.chars().take(32).collect();
+                        let msg: String = message.chars().take(400).collect();
+                        state.diag.push(
+                            if cat.is_empty() { "ops" } else { cat.as_str() },
+                            msg,
+                        );
                     }
                 }
             }

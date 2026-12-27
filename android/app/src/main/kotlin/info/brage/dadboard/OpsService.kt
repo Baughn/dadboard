@@ -11,6 +11,7 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.IBinder
 import android.util.Base64
+import android.util.Log
 import info.brage.dadboard.core.BundleVerifier
 import info.brage.dadboard.core.TargetResolver
 import info.brage.dadboard.core.WatchdogStateMachine
@@ -342,21 +343,49 @@ class OpsService : Service() {
         }
     }
 
+    private fun reportOpsLog(category: String, message: String) {
+        Log.w("DadboardOps", "[$category] $message")
+        try {
+            val obj = JSONObject()
+                .put("type", "ops_log")
+                .put("category", category)
+                .put("message", message.take(400))
+            ws?.send(obj.toString())
+        } catch (_: Throwable) {}
+    }
+
     private fun checkAndStageBundle() {
-        if (appConfig.bundlePubkeySpkiB64.isBlank()) return
+        if (appConfig.bundlePubkeySpkiB64.isBlank()) {
+            reportOpsLog("bundle", "skipped: bundle_pubkey_spki_b64 is blank in assets/config.json")
+            return
+        }
         try {
             val wd = WatchdogStateMachine(File(filesDir, "state.json"))
             val manifestResp = client.newCall(authedReq("/api/tablet/manifest").get().build()).execute().use { resp ->
-                if (!resp.isSuccessful) return
+                if (!resp.isSuccessful) {
+                    reportOpsLog("bundle", "manifest fetch failed: HTTP ${resp.code}")
+                    return
+                }
                 JSONObject(resp.body?.string() ?: return)
             }
             val version = manifestResp.getString("version")
             val seq = manifestResp.getLong("manifest_seq")
-            if (!wd.canAcceptBundle(version, seq)) return
+            if (!wd.canAcceptBundle(version, seq)) {
+                if (version != wd.active.version) {
+                    reportOpsLog(
+                        "bundle",
+                        "skipped $version (seq=$seq): highestSeenSeq=${wd.highestSeenSeq} active=${wd.active.version} blacklisted=${wd.blacklistedVersions}"
+                    )
+                }
+                return
+            }
 
             val zipUrl = manifestResp.getString("zip_url")
             val zipBytes = client.newCall(authedReq(zipUrl).get().build()).execute().use { resp ->
-                if (!resp.isSuccessful) return
+                if (!resp.isSuccessful) {
+                    reportOpsLog("bundle", "zip fetch $zipUrl failed: HTTP ${resp.code}")
+                    return
+                }
                 resp.body?.bytes() ?: return
             }
 
@@ -372,6 +401,7 @@ class OpsService : Service() {
             val targetSlot = wd.nextInactiveSlot()
             val slotDir = File(filesDir, if (targetSlot.name == "SLOT_A") "slot_a" else "slot_b")
             BundleVerifier.installAtomically(verified, slotDir)
+            reportOpsLog("bundle", "staged ${verified.manifest.version} (seq=${verified.manifest.manifestSeq}) into ${targetSlot.name}")
 
             val intent = Intent(MainActivity.ACTION_OPS_TO_UI).apply {
                 setPackage(packageName)
@@ -381,7 +411,10 @@ class OpsService : Service() {
                 putExtra("seq", verified.manifest.manifestSeq)
             }
             sendBroadcast(intent)
-        } catch (_: Throwable) {}
+        } catch (t: Throwable) {
+            Log.e("DadboardOps", "checkAndStageBundle failed", t)
+            reportOpsLog("bundle", "checkAndStageBundle error: ${t.javaClass.simpleName}: ${t.message}")
+        }
     }
 
     private fun postEmpty(path: String): String? = try {
