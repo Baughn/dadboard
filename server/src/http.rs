@@ -220,6 +220,18 @@ async fn handle_tablet_ws(socket: WebSocket, state: Arc<AppState>) {
         });
     }
 
+    // If a previous server instance restarted mid-dictation while the tunnel was offline,
+    // restore the persisted TV volume as soon as the tablet WebSocket reconnects.
+    {
+        let tv_rec = state.tv.clone();
+        let diag_rec = state.diag.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(vol)) = tv_rec.recover_pending_voice_mute().await {
+                diag_rec.push("tv", format!("ws-connect recovered voice mute -> volume {vol}"));
+            }
+        });
+    }
+
     let send_task = tokio::spawn(async move {
         while let Ok(cmd) = rx.recv().await {
             if let Ok(json) = serde_json::to_string(&cmd) {

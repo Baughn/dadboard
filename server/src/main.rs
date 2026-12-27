@@ -172,7 +172,7 @@ async fn cmd_serve() -> Result<()> {
         }),
         None => Arc::new(DisabledAdbTransport),
     };
-    let tv = Arc::new(TvController::new(transport));
+    let tv = Arc::new(TvController::new(transport).with_db(db.clone()));
     let alerts = Arc::new(Mutex::new(AlertEngine::new()));
     let alert_sink: Arc<dyn AlertSink> = Arc::new(DiscordWebhookSink::new(discord_webhook));
 
@@ -188,7 +188,7 @@ async fn cmd_serve() -> Result<()> {
 
     let state = Arc::new(AppState {
         db: db.clone(),
-        tv,
+        tv: tv.clone(),
         tunnel,
         diag: diag.clone(),
         imap: imap_cfg.clone(),
@@ -199,6 +199,17 @@ async fn cmd_serve() -> Result<()> {
         family_contacts,
         ws_tx: ws_tx.clone(),
     });
+
+    // Recover TV volume if a previous server instance restarted mid-dictation
+    {
+        let tv_boot = tv.clone();
+        let diag_boot = diag.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(vol)) = tv_boot.recover_pending_voice_mute().await {
+                diag_boot.push("tv", format!("startup recovered voice mute -> volume {vol}"));
+            }
+        });
+    }
 
     // Background read-only Gmail IMAP poller (every 3 min; 2h dead-man alert on failure)
     if let Some(cfg) = imap_cfg {

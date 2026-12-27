@@ -218,6 +218,12 @@ impl Database {
                 created_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS tv_voice_mute (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                saved_volume INTEGER NOT NULL,
+                muted_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS allowed_senders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 pattern TEXT NOT NULL UNIQUE,
@@ -680,6 +686,33 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute("DELETE FROM chat_messages WHERE id = ?1", params![id])?;
         Ok(rows > 0)
+    }
+
+    pub fn save_voice_mute_volume(&self, volume: u8, now: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO tv_voice_mute (id, saved_volume, muted_at) VALUES (1, ?1, ?2)",
+            params![i64::from(volume), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_voice_mute_volume(&self) -> Result<Option<u8>> {
+        let conn = self.conn.lock().unwrap();
+        let vol: Option<i64> = conn
+            .query_row(
+                "SELECT saved_volume FROM tv_voice_mute WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(vol.and_then(|v| u8::try_from(v).ok()))
+    }
+
+    pub fn clear_voice_mute_volume(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM tv_voice_mute WHERE id = 1", [])?;
+        Ok(())
     }
 
     /// Records Dad tapping `✓ Fint, har sett det` on a situation or message.

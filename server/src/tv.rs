@@ -3,8 +3,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+
+use crate::db::Database;
 
 /// Altibox Modell A `STREAM_MUSIC` volume controls connected Bluetooth audio devices
 /// (and does not respond to the physical TV remote's IR volume buttons).
@@ -126,12 +129,13 @@ impl AdbTransport for DisabledAdbTransport {
 
 #[derive(Default)]
 struct VoiceMuteState {
-    muted: bool,
+    saved_volume: Option<u8>,
     generation: u64,
 }
 
 pub struct TvController {
     transport: Arc<dyn AdbTransport>,
+    db: Option<Arc<Database>>,
     action_lock: Mutex<Option<Instant>>,
     voice_mute: Arc<Mutex<VoiceMuteState>>,
     cooldown: Duration,
@@ -144,6 +148,7 @@ impl TvController {
     pub fn new(transport: Arc<dyn AdbTransport>) -> Self {
         Self {
             transport,
+            db: None,
             action_lock: Mutex::new(None),
             voice_mute: Arc::new(Mutex::new(VoiceMuteState::default())),
             cooldown: TV_COOLDOWN,
@@ -151,6 +156,11 @@ impl TvController {
             wake_delay: Duration::from_millis(2200),
             mute_safety_timeout: VOICE_MUTE_AUTO_UNMUTE,
         }
+    }
+
+    pub fn with_db(mut self, db: Arc<Database>) -> Self {
+        self.db = Some(db);
+        self
     }
 
     #[cfg(test)]
@@ -161,6 +171,7 @@ impl TvController {
     ) -> Self {
         Self {
             transport,
+            db: None,
             action_lock: Mutex::new(None),
             voice_mute: Arc::new(Mutex::new(VoiceMuteState::default())),
             cooldown,
@@ -251,19 +262,23 @@ impl TvController {
         self.transport.reset_connection().await
     }
 
-    /// Temporarily mutes/unmutes the TV during voice recognition on the tablet.
-    /// - Idempotent: tracks whether Dadboard itself muted the TV so a stray unmute
-    ///   never toggles an already-unmuted TV into silence.
+    /// Temporarily mutes/unmutes the TV during voice recognition on the tablet
+    /// using only `cmd media_session volume --stream 3` (no `KEYCODE_VOLUME_MUTE` toggle).
+    /// - Reads and saves the current volume before setting 0, then restores that exact value.
+    /// - Already-silent TVs (`volume == 0`) are left untouched.
     /// - Standby-safe: refuses to mute (and avoids waking) a sleeping TV box.
-    /// - Safety net: automatically unmutes after `mute_safety_timeout` (45s) if the
-    ///   tablet drops Wi-Fi or crashes mid-dictation.
+    /// - Restart-safe: persists the saved volume in SQLite so a server restart mid-dictation
+    ///   restores the TV via `recover_pending_voice_mute()`.
+    /// - Safety net: automatically restores volume after `mute_safety_timeout` (45s).
     pub async fn set_voice_mute(&self, muted: bool) -> Result<bool> {
         let mut st = self.voice_mute.lock().await;
-        if st.muted == muted {
-            return Ok(st.muted);
-        }
 
         if muted {
+            if st.saved_volume.is_some() {
+                st.generation = st.generation.wrapping_add(1);
+                self.spawn_safety_restore(st.generation);
+                return Ok(true);
+            }
             if let Ok(power) = self
                 .transport
                 .shell("dumpsys power | grep mWakefulness=")
@@ -273,52 +288,84 @@ impl TvController {
                     return Ok(false);
                 }
             }
-            self.transport
-                .shell("input keyevent KEYCODE_VOLUME_MUTE")
+            let vol_out = self
+                .transport
+                .shell("cmd media_session volume --stream 3 --get")
                 .await
-                .context("send KEYCODE_VOLUME_MUTE (mute)")?;
-            let _ = self
+                .context("read current STREAM_MUSIC volume")?;
+            let current = parse_media_session_volume(&vol_out);
+            if current == Some(0) {
+                return Ok(false);
+            }
+            let restore_vol = current.unwrap_or(ALTIBOX_DEFAULT_VOLUME);
+
+            if let Some(db) = &self.db {
+                let _ = db.save_voice_mute_volume(restore_vol, Utc::now().timestamp());
+            }
+            if let Err(err) = self
                 .transport
                 .shell("cmd media_session volume --stream 3 --set 0")
-                .await;
-            st.muted = true;
-            st.generation = st.generation.wrapping_add(1);
-            let my_gen = st.generation;
-            let state_ref = self.voice_mute.clone();
-            let transport_ref = self.transport.clone();
-            let timeout = self.mute_safety_timeout;
-            tokio::spawn(async move {
-                tokio::time::sleep(timeout).await;
-                let mut guard = state_ref.lock().await;
-                if guard.muted && guard.generation == my_gen {
-                    guard.muted = false;
-                    guard.generation = guard.generation.wrapping_add(1);
-                    let _ = transport_ref
-                        .shell(&format!(
-                            "cmd media_session volume --stream 3 --set {ALTIBOX_DEFAULT_VOLUME}"
-                        ))
-                        .await;
-                    let _ = transport_ref
-                        .shell("input keyevent KEYCODE_VOLUME_MUTE")
-                        .await;
+                .await
+                .context("mute STREAM_MUSIC volume to 0")
+            {
+                if let Some(db) = &self.db {
+                    let _ = db.clear_voice_mute_volume();
                 }
-            });
+                return Err(err);
+            }
+
+            st.saved_volume = Some(restore_vol);
+            st.generation = st.generation.wrapping_add(1);
+            self.spawn_safety_restore(st.generation);
             Ok(true)
         } else {
-            st.muted = false;
-            st.generation = st.generation.wrapping_add(1);
-            let _ = self
-                .transport
-                .shell(&format!(
-                    "cmd media_session volume --stream 3 --set {ALTIBOX_DEFAULT_VOLUME}"
-                ))
-                .await;
-            self.transport
-                .shell("input keyevent KEYCODE_VOLUME_MUTE")
-                .await
-                .context("send KEYCODE_VOLUME_MUTE (unmute)")?;
+            let saved = st.saved_volume.or_else(|| {
+                self.db
+                    .as_ref()
+                    .and_then(|db| db.load_voice_mute_volume().ok().flatten())
+            });
+            let Some(vol) = saved else {
+                return Ok(false);
+            };
+            restore_volume_inner(&*self.transport, self.db.as_deref(), &mut st, vol).await?;
             Ok(false)
         }
+    }
+
+    /// Restores TV volume if a previous server instance crashed or restarted mid-dictation.
+    /// Returns `Ok(Some(vol))` if a persisted mute was restored.
+    pub async fn recover_pending_voice_mute(&self) -> Result<Option<u8>> {
+        let mut st = self.voice_mute.lock().await;
+        if st.saved_volume.is_some() {
+            // An active dictation in THIS process owns the mute state right now.
+            return Ok(None);
+        }
+        let Some(vol) = self
+            .db
+            .as_ref()
+            .and_then(|db| db.load_voice_mute_volume().ok().flatten())
+        else {
+            return Ok(None);
+        };
+        restore_volume_inner(&*self.transport, self.db.as_deref(), &mut st, vol).await?;
+        Ok(Some(vol))
+    }
+
+    fn spawn_safety_restore(&self, my_gen: u64) {
+        let state_ref = self.voice_mute.clone();
+        let transport_ref = self.transport.clone();
+        let db_ref = self.db.clone();
+        let timeout = self.mute_safety_timeout;
+        tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let mut guard = state_ref.lock().await;
+            if guard.generation == my_gen {
+                if let Some(vol) = guard.saved_volume {
+                    let _ = restore_volume_inner(&*transport_ref, db_ref.as_deref(), &mut guard, vol)
+                        .await;
+                }
+            }
+        });
     }
 
     pub async fn status(&self) -> TvStatus {
@@ -350,6 +397,40 @@ impl TvController {
             },
         }
     }
+}
+
+/// Parses `cmd media_session volume --stream 3 --get` output (e.g. `volume is 8 in range [0..15]`).
+pub fn parse_media_session_volume(output: &str) -> Option<u8> {
+    let lower = output.to_ascii_lowercase();
+    let idx = lower.find("volume is ")?;
+    let rest = &lower[idx + "volume is ".len()..];
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u8>().ok()
+}
+
+async fn restore_volume_inner(
+    transport: &dyn AdbTransport,
+    db: Option<&Database>,
+    st: &mut VoiceMuteState,
+    vol: u8,
+) -> Result<()> {
+    transport
+        .shell(&format!("cmd media_session volume --stream 3 --set {vol}"))
+        .await
+        .with_context(|| format!("restore STREAM_MUSIC volume to {vol}"))?;
+    st.saved_volume = None;
+    st.generation = st.generation.wrapping_add(1);
+    if let Some(db) = db {
+        let _ = db.clear_voice_mute_volume();
+    }
+    Ok(())
 }
 
 /// Parses real `dumpsys activity activities | grep ResumedActivity` output from Altibox Modell A.
@@ -407,6 +488,7 @@ mod tests {
     struct MockAdb {
         commands: StdMutex<Vec<String>>,
         resumed: StdMutex<String>,
+        volume: StdMutex<u8>,
         fail: StdMutex<bool>,
     }
 
@@ -415,6 +497,7 @@ mod tests {
             Self {
                 commands: StdMutex::new(Vec::new()),
                 resumed: StdMutex::new(resumed.to_string()),
+                volume: StdMutex::new(6),
                 fail: StdMutex::new(false),
             }
         }
@@ -429,6 +512,10 @@ mod tests {
             self.commands.lock().unwrap().push(cmd.to_string());
             if cmd.contains("mWakefulness") {
                 return Ok("  mWakefulness=Awake".to_string());
+            }
+            if cmd.contains("media_session volume") && cmd.contains("--get") {
+                let vol = *self.volume.lock().unwrap();
+                return Ok(format!("[V] will get volume\n[V] volume is {vol} in range [0..15]\n"));
             }
             if cmd.contains("ResumedActivity") {
                 return Ok(self.resumed.lock().unwrap().clone());
@@ -527,38 +614,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_mute_is_idempotent_and_restores_volume() {
+    async fn voice_mute_saves_and_restores_exact_volume_and_recovers_after_restart() {
+        assert_eq!(parse_media_session_volume("[V] volume is 9 in range [0..15]"), Some(9));
+        assert_eq!(parse_media_session_volume("volume is 0 in range [0..15]"), Some(0));
+        assert_eq!(parse_media_session_volume("garbage"), None);
+
         let mock = Arc::new(MockAdb::new(
             "topResumedActivity=ActivityRecord{1 u0 no.altibox.stb/.MainActivity t1}",
         ));
+        *mock.volume.lock().unwrap() = 9;
+        let db = Arc::new(Database::open_in_memory().unwrap());
         let ctrl = TvController::with_timings(
             mock.clone(),
             Duration::from_millis(0),
             Duration::from_millis(0),
-        );
+        )
+        .with_db(db.clone());
 
         // Unmute when not muted -> no-op
         assert_eq!(ctrl.set_voice_mute(false).await.unwrap(), false);
         assert!(mock.commands.lock().unwrap().is_empty());
 
-        // Mute once -> sends wakefulness check, KEYCODE_VOLUME_MUTE, and stream 3 set 0
+        // Mute once -> reads current volume (9), persists to SQLite, sets 0 (NO KEYCODE_VOLUME_MUTE!)
         assert_eq!(ctrl.set_voice_mute(true).await.unwrap(), true);
+        assert_eq!(db.load_voice_mute_volume().unwrap(), Some(9));
         let after_first = mock.commands.lock().unwrap().len();
         assert_eq!(after_first, 3);
+        assert!(mock.commands.lock().unwrap().iter().all(|c| !c.contains("KEYCODE_VOLUME_MUTE")));
+        assert!(mock.commands.lock().unwrap()[2].contains("--set 0"));
 
-        // Second mute is idempotent -> no duplicate toggle
+        // Second mute is idempotent -> no duplicate ADB command
         assert_eq!(ctrl.set_voice_mute(true).await.unwrap(), true);
         assert_eq!(mock.commands.lock().unwrap().len(), after_first);
 
-        // Unmute -> restores stream 3 volume 6 and toggles mute back off
+        // Unmute -> restores exact saved volume (9) and clears DB
         assert_eq!(ctrl.set_voice_mute(false).await.unwrap(), false);
+        assert_eq!(db.load_voice_mute_volume().unwrap(), None);
         let cmds = mock.commands.lock().unwrap().clone();
-        assert_eq!(cmds.len(), 5);
-        assert!(cmds[3].contains("--set 6"));
-        assert_eq!(cmds[4], "input keyevent KEYCODE_VOLUME_MUTE");
+        assert_eq!(cmds.len(), 4);
+        assert!(cmds[3].contains("--set 9"));
+        assert!(cmds.iter().all(|c| !c.contains("KEYCODE_VOLUME_MUTE")));
 
-        // Second unmute -> no-op
-        assert_eq!(ctrl.set_voice_mute(false).await.unwrap(), false);
-        assert_eq!(mock.commands.lock().unwrap().len(), 5);
+        // Already-silent TV (volume == 0) is left untouched
+        *mock.volume.lock().unwrap() = 0;
+        assert_eq!(ctrl.set_voice_mute(true).await.unwrap(), false);
+        assert_eq!(db.load_voice_mute_volume().unwrap(), None);
+
+        // Simulate server restart mid-dictation: mute at volume 11, drop controller, recover on fresh controller
+        *mock.volume.lock().unwrap() = 11;
+        assert_eq!(ctrl.set_voice_mute(true).await.unwrap(), true);
+        assert_eq!(db.load_voice_mute_volume().unwrap(), Some(11));
+        drop(ctrl);
+
+        let fresh_ctrl = TvController::with_timings(
+            mock.clone(),
+            Duration::from_millis(0),
+            Duration::from_millis(0),
+        )
+        .with_db(db.clone());
+        assert_eq!(fresh_ctrl.recover_pending_voice_mute().await.unwrap(), Some(11));
+        assert_eq!(db.load_voice_mute_volume().unwrap(), None);
+        assert!(mock.commands.lock().unwrap().last().unwrap().contains("--set 11"));
     }
 }

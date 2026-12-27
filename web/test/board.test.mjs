@@ -128,6 +128,7 @@ test("two-phase JSON commit and per-quadrant error boundary in simulated DOM", (
   });
   for (const id of [
     "night-dim", "ambient-date", "ambient-time", "sync-pill", "tv-status-pill",
+    "btn-open-chat", "rail-tab-chat",
     "overview-grid", "focus-shell", "zone-situations", "zone-schedule",
     "zone-messages", "zone-tv", "focus-title", "focus-content"
   ]) {
@@ -188,6 +189,19 @@ test("two-phase JSON commit and per-quadrant error boundary in simulated DOM", (
   assert.equal(ctx.DadboardApp.receiveBoardJson(JSON.stringify(valid)), true);
   assert.deepEqual(ackedHashes, ["aaaa1111bbbb2222cccc3333dddd4444"]);
   assert.match(elements.get("zone-situations").innerHTML, /Oslo-tur 28\. des/);
+  // Without Dadboard.sendChat AND board.chat_messages, chat entry buttons stay hidden
+  assert.equal(elements.get("btn-open-chat").classList.contains("hidden"), true);
+  assert.equal(elements.get("rail-tab-chat").classList.contains("hidden"), true);
+
+  // When both APK sendChat and server chat_messages are present, chat buttons appear
+  ctx.Dadboard.sendChat = () => {};
+  const withChat = structuredClone(valid);
+  withChat.content_hash = "cccc1111dddd2222eeee3333ffff4444";
+  withChat.chat_messages = [];
+  assert.equal(ctx.DadboardApp.receiveBoardJson(JSON.stringify(withChat)), true);
+  assert.equal(elements.get("btn-open-chat").classList.contains("hidden"), false);
+  assert.equal(elements.get("rail-tab-chat").classList.contains("hidden"), false);
+  ackedHashes.pop();
 
   // 2. Unparseable poison JSON -> MUST NOT ackDataRender, preserves previous board
   assert.equal(ctx.DadboardApp.receiveBoardJson("{broken json"), false);

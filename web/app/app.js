@@ -47,6 +47,7 @@
     chatSending: false,
     chatOptimistic: null,
     chatNotice: null,
+    serverHasChat: false,
     voiceAvailable: false,
     voiceListening: false
   };
@@ -61,6 +62,10 @@
 
   function bridge() {
     return window.Dadboard || null;
+  }
+
+  function isChatReady() {
+    return Boolean(bridge() && typeof bridge().sendChat === "function" && state.serverHasChat);
   }
 
   function debouncedTap() {
@@ -414,6 +419,17 @@
   function renderAll() {
     renderClockAndNight();
 
+    var chatReady = isChatReady();
+    var topChatBtn = document.getElementById("btn-open-chat");
+    if (topChatBtn) topChatBtn.classList.toggle("hidden", !chatReady);
+    var railChatBtn = document.getElementById("rail-tab-chat");
+    if (railChatBtn) railChatBtn.classList.toggle("hidden", !chatReady);
+    if (state.focusZone === "chat" && !chatReady) {
+      stopVoiceIfActive();
+      state.focusZone = null;
+      state.focusPage = 0;
+    }
+
     var tvPill = document.getElementById("tv-status-pill");
     tvPill.textContent = (Date.now() < state.tvLockedUntilMs && state.tvBusyLabel)
       ? state.tvBusyLabel
@@ -640,6 +656,8 @@
         return false;
       }
       var prevBoard = state.board;
+      var prevServerHasChat = state.serverHasChat;
+      state.serverHasChat = Array.isArray(parsed.chat_messages);
       state.board = parsed;
       if (!Array.isArray(state.board.chat_messages)) {
         state.board.chat_messages = [];
@@ -661,6 +679,7 @@
       } else {
         // One or more quadrants failed to render cleanly -> do NOT overwrite last_good_data.json
         state.board = prevBoard;
+        state.serverHasChat = prevServerHasChat;
         return false;
       }
     },
