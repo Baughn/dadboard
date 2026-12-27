@@ -15,8 +15,7 @@ class BootReceiver : BroadcastReceiver() {
             try {
                 context.startForegroundService(Intent(context, OpsService::class.java))
             } catch (_: Throwable) {
-                // Android 15+ may restrict dataSync FGS from BOOT_COMPLETED;
-                // MainActivity starts OpsService once launched below.
+                // MainActivity starts OpsService too, once launched below.
             }
             val ui = Intent(context, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
