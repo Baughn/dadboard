@@ -67,6 +67,8 @@ pub struct BoardMessage {
     pub body: String,
     pub received_at: i64,
     pub approved: bool,
+    #[serde(default)]
+    pub approved_at: Option<i64>,
     pub acked_at: Option<i64>,
     pub external_id: Option<String>,
 }
@@ -189,6 +191,7 @@ impl Database {
                 body TEXT NOT NULL,
                 received_at INTEGER NOT NULL,
                 approved INTEGER NOT NULL DEFAULT 0,
+                approved_at INTEGER,
                 acked_at INTEGER,
                 external_id TEXT UNIQUE
             );
@@ -242,18 +245,21 @@ impl Database {
             "#,
         )?;
 
-        // Safe schema migration for existing DBs created before external_id was added
-        let has_ext_id: bool = conn
+        // Safe schema migrations for existing DBs
+        let msg_cols: Vec<String> = conn
             .prepare("PRAGMA table_info(messages)")?
             .query_map([], |r| r.get::<_, String>(1))?
             .filter_map(|r| r.ok())
-            .any(|col| col == "external_id");
-        if !has_ext_id {
+            .collect();
+        if !msg_cols.iter().any(|col| col == "external_id") {
             conn.execute("ALTER TABLE messages ADD COLUMN external_id TEXT", [])?;
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_external_id ON messages(external_id) WHERE external_id IS NOT NULL",
                 [],
             )?;
+        }
+        if !msg_cols.iter().any(|col| col == "approved_at") {
+            conn.execute("ALTER TABLE messages ADD COLUMN approved_at INTEGER", [])?;
         }
 
         // Seed default Norwegian TV channels if table is empty
@@ -399,6 +405,10 @@ impl Database {
     }
 
     pub fn create_message(&self, input: &NewMessage) -> Result<BoardMessage> {
+        self.create_message_at(input, Utc::now().timestamp())
+    }
+
+    pub fn create_message_at(&self, input: &NewMessage, now: i64) -> Result<BoardMessage> {
         if input.kind != "family_note" && input.kind != "email" {
             bail!("invalid message kind: {}", input.kind);
         }
@@ -411,10 +421,11 @@ impl Database {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let approved_at = if input.approved { Some(now) } else { None };
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO messages (kind, sender, subject, summary, body, received_at, approved, external_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO messages (kind, sender, subject, summary, body, received_at, approved, approved_at, external_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 input.kind,
                 input.sender.trim(),
@@ -423,6 +434,7 @@ impl Database {
                 input.body.trim(),
                 input.received_at,
                 if input.approved { 1 } else { 0 },
+                approved_at,
                 ext,
             ],
         )?;
@@ -436,6 +448,7 @@ impl Database {
             body: input.body.trim().to_string(),
             received_at: input.received_at,
             approved: input.approved,
+            approved_at,
             acked_at: None,
             external_id: ext,
         })
@@ -507,10 +520,15 @@ impl Database {
     }
 
     pub fn set_message_approved(&self, id: i64, approved: bool) -> Result<bool> {
+        self.set_message_approved_at(id, approved, Utc::now().timestamp())
+    }
+
+    pub fn set_message_approved_at(&self, id: i64, approved: bool, now: i64) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
+        let approved_at = if approved { Some(now) } else { None };
         let rows = conn.execute(
-            "UPDATE messages SET approved = ?1 WHERE id = ?2",
-            params![if approved { 1 } else { 0 }, id],
+            "UPDATE messages SET approved = ?1, approved_at = ?2 WHERE id = ?3",
+            params![if approved { 1 } else { 0 }, approved_at, id],
         )?;
         Ok(rows > 0)
     }
@@ -573,7 +591,7 @@ impl Database {
     pub fn list_all_messages(&self) -> Result<Vec<BoardMessage>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, kind, sender, subject, summary, body, received_at, approved, acked_at, external_id
+            "SELECT id, kind, sender, subject, summary, body, received_at, approved, approved_at, acked_at, external_id
              FROM messages ORDER BY received_at DESC, id DESC LIMIT 100",
         )?;
         let rows = stmt
@@ -587,8 +605,9 @@ impl Database {
                     body: r.get(5)?,
                     received_at: r.get(6)?,
                     approved: r.get::<_, i64>(7)? != 0,
-                    acked_at: r.get(8)?,
-                    external_id: r.get(9)?,
+                    approved_at: r.get(8)?,
+                    acked_at: r.get(9)?,
+                    external_id: r.get(10)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -666,8 +685,9 @@ impl Database {
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let mut msg_stmt = conn.prepare(
-            "SELECT id, kind, sender, subject, summary, body, received_at, approved, acked_at, external_id
-             FROM messages WHERE approved = 1 ORDER BY received_at DESC, id DESC LIMIT 20",
+            "SELECT id, kind, sender, subject, summary, body, received_at, approved, approved_at, acked_at, external_id
+             FROM messages WHERE approved = 1
+             ORDER BY COALESCE(approved_at, received_at) DESC, received_at DESC, id DESC LIMIT 20",
         )?;
         let messages = msg_stmt
             .query_map([], |r| {
@@ -680,8 +700,9 @@ impl Database {
                     body: r.get(5)?,
                     received_at: r.get(6)?,
                     approved: r.get::<_, i64>(7)? != 0,
-                    acked_at: r.get(8)?,
-                    external_id: r.get(9)?,
+                    approved_at: r.get(8)?,
+                    acked_at: r.get(9)?,
+                    external_id: r.get(10)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1085,6 +1106,136 @@ mod tests {
         assert!(
             db.ingest_email_if_new(&msg).unwrap().is_none(),
             "dismissed Message-ID must never be re-ingested"
+        );
+    }
+
+    #[test]
+    fn board_orders_messages_by_approved_at_desc_and_migrates_legacy_db() {
+        // 1. Verify safe migration from a pre-approved_at schema
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL CHECK(kind IN ('family_note', 'email')),
+                sender TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                body TEXT NOT NULL,
+                received_at INTEGER NOT NULL,
+                approved INTEGER NOT NULL DEFAULT 0,
+                acked_at INTEGER,
+                external_id TEXT UNIQUE
+            );
+            INSERT INTO messages (kind, sender, subject, summary, body, received_at, approved)
+            VALUES ('family_note', 'Svein', 'Fra Svein', 'Legacy note', 'Legacy note', 1798000000, 1);
+            "#,
+        )
+        .unwrap();
+        let db = Database::init(conn).unwrap();
+        let snap0 = db.board_snapshot(1_798_100_000, vec![]).unwrap();
+        assert_eq!(snap0.messages.len(), 1);
+        assert_eq!(snap0.messages[0].approved_at, None);
+        let legacy_id = snap0.messages[0].id;
+
+        // 2. Older email (received 5 days before legacy note) approved later must sort ABOVE legacy note
+        let old_email = db
+            .create_message_at(
+                &NewMessage {
+                    kind: "email".into(),
+                    sender: "Polar Kraft".into(),
+                    subject: "Norgespris".into(),
+                    summary: "Strømoppdatering".into(),
+                    body: "Detaljer".into(),
+                    received_at: 1_797_500_000,
+                    approved: false,
+                    external_id: Some("<pk-1@polarkraft.no>".into()),
+                },
+                1_798_050_000,
+            )
+            .unwrap();
+        assert_eq!(old_email.approved_at, None);
+
+        assert!(db
+            .set_message_approved_at(old_email.id, true, 1_798_060_000)
+            .unwrap());
+
+        let snap1 = db.board_snapshot(1_798_100_000, vec![]).unwrap();
+        let ids1: Vec<i64> = snap1.messages.iter().map(|m| m.id).collect();
+        assert_eq!(ids1, vec![old_email.id, legacy_id]);
+        assert_eq!(snap1.messages[0].approved_at, Some(1_798_060_000));
+
+        // 3. New family note created approved at an even later time sorts at index 0
+        let new_note = db
+            .create_message_at(
+                &NewMessage {
+                    kind: "family_note".into(),
+                    sender: "Søster".into(),
+                    subject: "Fra Søster".into(),
+                    summary: "Kommer innom i morgen".into(),
+                    body: "Kommer innom i morgen".into(),
+                    received_at: 1_798_070_000,
+                    approved: true,
+                    external_id: None,
+                },
+                1_798_070_000,
+            )
+            .unwrap();
+        let snap2 = db.board_snapshot(1_798_100_000, vec![]).unwrap();
+        let ids2: Vec<i64> = snap2.messages.iter().map(|m| m.id).collect();
+        assert_eq!(ids2, vec![new_note.id, old_email.id, legacy_id]);
+
+        // 4. Hiding clears approved_at; re-approving bumps it to the top
+        assert!(db
+            .set_message_approved_at(legacy_id, false, 1_798_075_000)
+            .unwrap());
+        let snap3 = db.board_snapshot(1_798_100_000, vec![]).unwrap();
+        let ids3: Vec<i64> = snap3.messages.iter().map(|m| m.id).collect();
+        assert_eq!(ids3, vec![new_note.id, old_email.id]);
+
+        assert!(db
+            .set_message_approved_at(legacy_id, true, 1_798_080_000)
+            .unwrap());
+        let snap4 = db.board_snapshot(1_798_100_000, vec![]).unwrap();
+        let ids4: Vec<i64> = snap4.messages.iter().map(|m| m.id).collect();
+        assert_eq!(ids4, vec![legacy_id, new_note.id, old_email.id]);
+
+        // 5. Same-second batch auto-approval tie-breaks by received_at DESC
+        let batch_older = db
+            .create_message_at(
+                &NewMessage {
+                    kind: "email".into(),
+                    sender: "SAS".into(),
+                    subject: "A".into(),
+                    summary: "Eldre i batch".into(),
+                    body: "".into(),
+                    received_at: 1_798_085_000,
+                    approved: true,
+                    external_id: Some("<batch-a@sas.no>".into()),
+                },
+                1_798_090_000,
+            )
+            .unwrap();
+        let batch_newer = db
+            .create_message_at(
+                &NewMessage {
+                    kind: "email".into(),
+                    sender: "SAS".into(),
+                    subject: "B".into(),
+                    summary: "Nyere i batch".into(),
+                    body: "".into(),
+                    received_at: 1_798_086_000,
+                    approved: true,
+                    external_id: Some("<batch-b@sas.no>".into()),
+                },
+                1_798_090_000,
+            )
+            .unwrap();
+        let snap5 = db.board_snapshot(1_798_100_000, vec![]).unwrap();
+        let ids5: Vec<i64> = snap5.messages.iter().map(|m| m.id).collect();
+        assert_eq!(
+            ids5,
+            vec![batch_newer.id, batch_older.id, legacy_id, new_note.id, old_email.id]
         );
     }
 }
