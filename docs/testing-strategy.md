@@ -1,90 +1,73 @@
 # Dadboard — Testing & Verification Strategy
 
-**Core Principle:** The highest-stakes failure mode is bricking the frozen Android Device Owner shell (a 12-hour trip from Dublin to fix). Testing therefore concentrates automated rigor—including **stateful property/fuzz tests**—on the frozen shell's state machines, cross-language bundle verification, server state/protocol invariants, and the `1280×800` wall-tablet UI, while **never touching the live Altibox TV** during automated test runs.
+**Core Principle:** The highest-stakes failure mode is stranding the wall-mounted tablet (a 12-hour trip from Dublin to fix). Automated rigor—including **stateful property/fuzz tests** and a **cross-language Rust→Kotlin cryptographic vector**—concentrates on the watchdog/bundle/cache state machines, server security & protocol invariants, and wall-tablet UI invariants, while **never touching the live Altibox TV** during automated test runs.
+
+Run all three automated suites together with:
+```sh
+./tools/test-all.sh
+```
 
 ---
 
-## 1. Frozen Android Shell (`android/`) — Highest Priority
+## 1. Android `:core` JVM Unit, Cross-Language & Fuzz Tests (`gradle -p android :core:test`)
 
-Keep the ~250–280 LOC shell cleanly split between **pure Kotlin state machines** (zero Android framework dependencies, sub-second JVM tests via `./gradlew test`) and **thin Android glue** (verified via ADB on the real Lenovo `TB336FU` before the End-of-Day-3 freeze).
+Pure Kotlin state machines (`android/core/`, zero Android framework dependencies) run in seconds on the JVM:
 
-### Pure JVM Unit & Property/Fuzz Tests (`./gradlew test`)
-1. **Cross-Language Rust → Kotlin Bundle Verifier Test:**
-   - The Rust `server/` test suite exports a real signed bundle fixture (manifest JSON + zip + `SHA256withECDSA` P-256 signature) that the Kotlin JVM verifier test validates directly.
+1. **Cross-Language Rust → Kotlin Bundle Verifier (`BundleVerifierCrossLangTest`):**
+   - Validates the real signed bundle fixture exported by `server/tests/cross_lang_vector.rs` (`shared/test-vectors/signed-bundle/`: `manifest.json`, `bundle.zip`, `manifest.sig.b64`, `public_key_spki.b64`).
    - Guarantees zero DER vs. IEEE-P1363 ECDSA mismatch, zero canonicalization drift, and safe zip extraction.
-   - **Negative cases:** tampered file byte, wrong/corrupt signature, missing or unlisted extra file, `manifest_seq <= current_seq` replay/downgrade, `min_shell_version > SHELL_VERSION`, zip path traversal (`../`).
-2. **Stateful Property / Randomized Sequence Tests (`TRIAL` vs. `PROMOTED` Watchdog + Slot Manager + Two-Phase JSON Cache):**
-   - Feed thousands of arbitrary event sequences (with a fake monotonic clock and in-memory/temp filesystem):
-     - `Download(seq, valid/corrupt)`, `Ready(v)`, `Heartbeat`, `JsError`, `RenderProcessGone`, `ClockAdvance(dt)`, `ClockJumpBackwards`, `SyncData(hash, valid/corrupt)`, `AckDataRender(hash)`, `ForceFactory`, `RollbackTo(v)`, `ProcessCrashAndRestart`, `TruncateStateJson`.
-   - **Invariants asserted after *every* single step:**
-     - `known_good` is **never** added to `blacklisted_versions` (even across repeated `onRenderProcessGone` bursts and 10-min `factory/` cooldowns).
-     - A `TRIAL` bundle is **never** promoted without satisfying `ready()` ≤15s, zero fatal errors for 45s, 3 consecutive heartbeats, and 120s clean uptime.
-     - Any single fatal error, renderer crash, or >20s heartbeat gap in `TRIAL` immediately reverts to `known_good` (or `factory/`) and blacklists `bad_version`.
-     - No unverified or downgraded (`manifest_seq <= current`) bundle is ever activated.
-     - `last_good_data.json` is **never** overwritten unless `ackDataRender(matchingHash)` succeeds.
-     - Corrupt or missing `state.json` always boots cleanly into `factory/` (never crashes or leaves an undefined active slot).
-     - After any finite burst of transient `PROMOTED` crashes followed by calm operation, the shell eventually recovers from the 10-min `factory/` cooldown back to `known_good`.
-3. **10-Second Corner-Hold & Privacy Modal Property Tests:**
-   - Arbitrary press/release/pause/timeout/PIN sequences verify:
-     - Any release before 10s cancels (no cloth-wipe or tremor misfires).
-     - Continuous hold ≥10s opens Tier-1; 20s idle auto-dismisses cleanly.
-     - `pixelCopyPaused` is **always** `true` whenever Tier-2 PIN entry or the Android Wi-Fi picker is active, and returns to `false` once dismissed.
-4. **TCP Byte-Forwarder Framing Tests (Tablet-Only TV Fallback):**
-   - Randomized frame chunking, concurrent close/EOF, and reconnect teardown against a local loopback echo/mock server.
-
-### Real-Device ADB Smoke Tests (Lenovo `TB336FU`, Day 2–3 Before Freeze)
-1. **Per-Version HTTP Origin Isolation:** Load `v1` and `v2` (`http://v<N>.appassets.dadboard.internal`), poison `localStorage` in `v2`, roll back to `v1` and `factory/` → confirm zero state leakage and Service Workers disabled.
-2. **`:ops` Separate-Process Survival:** Confirm two PIDs (`main` + `:ops`). Trigger an intentional infinite JS loop / crash in `main` → verify `:ops` remains connected over WebSocket, executes `rollback_to` / `force_factory`, and recovers `main`.
-3. **`PixelCopy` Privacy Gate:** Confirm Overview returns a valid JPEG; open Tier-2 PIN screen and confirm screenshot requests are refused/paused.
-4. **Device Owner & ZUI Survival:** Reboot lands directly in Dadboard (`LockTask`, zero lockscreen, zero `com.zui.freeform.sidebar`), Wi-Fi reconnects automatically, and overnight `com.zui.pp` leaves `:ops` and Tailscale alive.
+   - Asserts rejection of tampered bytes, bad signatures, missing/unlisted files, `manifest_seq <= current_seq` replay/downgrade, `min_shell_version > SHELL_VERSION`, and zip path traversal (`../`).
+2. **Watchdog & Two-Phase Cache Property/Fuzz Tests (`WatchdogAndCachePropertyTest`):**
+   - Unit tests for exact `TRIAL` promotion gates (`ready()` ≤15s, ≥45s error-free, ≥3 heartbeats, ≥120s clean uptime), 1-strike `TRIAL` rollback + blacklisting, never-blacklisted `PROMOTED` (`known_good`), corrupt `state.json` → clean `factory/` boot, **interrupted-trial reboot retry (up to 3 attempts before blacklisting)**, and two-phase `DataCache` commit on matching `ackDataRender(hash)`.
+   - **2,000-sequence randomized fuzz test** (`propertyFuzz2000RandomEventSequencesPreserveAllSafetyInvariants`) asserting all invariants after every step.
+3. **10-Second Corner-Hold & Privacy Modal Property Tests (`CornerHoldPropertyTest`):**
+   - Verifies continuous 10s hold requirement (early release cancels) and 20s idle auto-dismiss.
+   - **1,000-sequence randomized fuzz test** asserting `pixelCopyPaused` is always `true` during Tier-2 PIN entry and Wi-Fi settings, and returns to `false` on dismiss.
+4. **Dynamic Altibox Target Resolution (`TargetResolverTest`):**
+   - Verifies automatic recovery when Altibox's DHCP IP changes via mDNS re-discovery, and graceful `null` handling when unreachable.
 
 ---
 
-## 2. Rust Server (`server/`) — `cargo test` + `proptest`
+## 2. Rust Server (`cargo test --manifest-path server/Cargo.toml`)
 
-1. **Bundle Signer & Publisher:**
-   - Deterministic zip generation, per-file SHA-256, P-256 ECDSA sign/verify round-trip, strict monotonic `manifest_seq`.
-   - Exports a signed bundle test vector consumed by the Kotlin JVM test suite.
-   - **Property tests (`proptest`):** arbitrary file trees/contents always verify when unmodified and always fail verification when any single byte, filename, or `manifest_seq` is mutated.
-2. **SQLite Board State & Domain Rules:**
-   - Ongoing Situations auto-expire cleanly after their mandatory expiry timestamp; Dad's `✓ Fint, har sett det` acknowledgment persists and reflects in the family UI; WAL concurrent reads/writes never fail; invalid inputs return 4xx.
-   - **Property tests (`proptest`):** arbitrary sequences of card creates, edits, expiries, acknowledgments, and clock advancements never produce orphaned rows, negative/corrupt state, or leaked expired items on Dad's board.
-3. **Tablet WebSocket & HTTP API:**
-   - Bearer token auth rejects missing/wrong tokens (401); accepts valid tablet token.
-   - Live command dispatch (`sync`, `rollback_to`, `force_factory`, `screenshot`), telemetry/blacklist persistence, and clean session replacement on abrupt disconnect/reconnect.
-4. **Dead-Man Alerting (Raw Discord Webhook behind an injectable HTTP endpoint/mock):**
-   - Fires on >5 min missed heartbeat (>2 min post-deploy) and on `TRIAL` bundle blacklist.
-   - **Property/state test:** arbitrary sequences of heartbeats, disconnects, reconnects, and clock ticks fire alerts when thresholds are crossed and deduplicate (never spam Discord every 10 seconds), resetting cleanly once heartbeats resume.
-5. **Altibox TV Controller (Mock ADB Transport — Zero Live TV Calls):**
-   - Tests stateless macros (`wake` → `KEYCODE_TV` → pause → channel digits), 2–3s button lock/debounce, `ResumedActivity` parser against real `dumpsys` captures from `.87`, volume-15 guard, and graceful unreachable-box handling.
-   - **Property test:** arbitrary overlapping button taps (panic-mashing) never interleave partial key sequences or corrupt channel tuning.
+37 automated tests (36 unit/async/`proptest` tests + 1 cross-language vector test) covering:
+
+1. **Bundle Signer & Publisher (`bundle.rs`, `tests/cross_lang_vector.rs`):**
+   - Deterministic zip generation, per-file SHA-256, P-256 ECDSA sign/verify round-trip, SPKI/PKCS8 PEM round-trip, replay/downgrade/shell-version/path-traversal/extra-file rejections, and `proptest` fuzzing arbitrary file trees & mutations.
+2. **SQLite Board State & Domain Rules (`db.rs`):**
+   - Situation auto-expiry, unapproved email filtering, `approved_at DESC` ordering + legacy DB migration, strict lookalike-domain rejection, `dismissed_emails` deduplication, and `proptest` fuzzing arbitrary state transitions.
+3. **HTTP / Tablet / Family / APK / Chat API (`http.rs`):**
+   - Bearer auth enforcement on `/api/tablet/*` (including `/apk/latest` and `/apk/{N}`), situation create/ack round-trip, signed bundle download, single-stream tablet chat round-trip + `tablet-chat` trigger generation, IMAP search validation, and XSS check confirming `family_ui.html` has no unescaped `JSON.stringify` in inline handlers.
+4. **IMAP MIME Decoding & Anti-Spoofing Auth (`imap.rs`):**
+   - Norwegian RFC 2047 Q/B header decoding, strict pre-RFC-2047 RFC 5322 `From:` parsing (blocks crafted/duplicate headers), topmost `Authentication-Results` DMARC/DKIM verification (blocks forged headers), multipart base64/QP/HTML stripping, tracking-link stub fallback, Gmail `[Gmail]/All Mail` search parsing, and arbitrary FETCH section ordering.
+5. **Dead-Man Alerting (`alerts.rs`):**
+   - 5-min normal vs. 2-min post-deploy silence thresholds, deduplication, recovery notifications, and `proptest` verifying alerts never spam and cleanly alternate offline/recovered.
+6. **Altibox TV Controller & Loopback Tunnel (`tv.rs`, `tunnel.rs`):**
+   - Mock ADB transport (zero live TV calls): `ResumedActivity` parsing against real `.87` captures, stateless `KEYCODE_TV` escape + `STREAM_MUSIC = 6/15` guard, panic-mash serialization & 2.5s debounce, unreachable-box handling, **voice auto-mute save/restore + SQLite restart recovery**, and bidirectional WS-to-TCP tunnel framing/teardown.
 
 ---
 
-## 3. Wall-Tablet Web UI (`web/`) — Headless Chromium at `1280×800`
+## 3. Wall-Tablet Web UI (`node --test web/test/board.test.mjs`)
 
-Runs against exact `1280×800` logical viewport (matching the Lenovo `TB336FU`'s `1280×800 dp` landscape screen):
+Fast, zero-browser Node.js test suite (9 tests) covering `web/app/` and `web/factory/`:
 
-1. **Per-Quadrant Error Boundaries & Two-Phase `ackDataRender`:**
-   - Corrupting one quadrant's payload renders the other 3 cleanly; unparseable top-level JSON never invokes `ackDataRender` and keeps the previous cached board visible.
-2. **Clock-Skew Guard:**
-   - Freezing `Date` before `BUILD_EPOCH` suppresses relative countdowns (*"Om 6 dager"*) and renders literal Norwegian dates (`28. desember`).
-3. **Fixed-Anchor 2-State UX & Touch Hygiene:**
-   - 2×2 Overview → 1-tap Focus sheet with `← Tilbake til oversikt` + fixed ≥80dp landmark rail → 90s idle auto-return (60s for TV).
-   - 400ms double-tap debounce; bounding-box assertions verifying every interactive button is `≥64px` (`≥80px` for TV tiles and landmark rail) with zero overflow/scrollbars at `1280×800`.
-4. **Zero-Panic Degraded States & `factory/`:**
-   - Offline/stale data displays calm *"Sist oppdatert … · Venter på nett"* pill (zero red banners or blank screens); TV unreachable shows *"TV-boksen svarer ikke akkurat nå"*; night dim (`23:00–06:30`) activates cleanly; `factory/` renders clock + family numbers with zero network or storage calls.
+1. **Clock-skew guard:** RTC `< BUILD_EPOCH` switches relative countdowns to literal Norwegian calendar dates.
+2. **Night dim schedule:** Strictly activates between `23:00` and `06:30`.
+3. **Two-phase JSON protection:** `validateBoardSnapshot` rejects malformed/partial payloads; simulated DOM test verifies per-quadrant error boundaries isolate failures and prevent `ackDataRender` on bad top-level JSON.
+4. **TV status & chat calm Norwegian copy:** Maps every TV state and chat waiting transition (>2 min + clock skew) to calm Norwegian text.
+5. **`factory/index.html` zero-storage / zero-network invariant:** Static verification that `factory/` performs no `fetch`, `localStorage`, `sessionStorage`, `indexedDB`, or external requests.
+6. **Zero external CDN & elder touch-target CSS invariants:** Verifies zero external URLs and `≥64px` / `≥80px` target rules in `web/app/style.css`.
+7. **Property test:** `formatEventWhen` never throws or emits `NaN`/`undefined` for arbitrary timestamps.
 
 ---
 
-## 4. Hardware, Usability & Days 4–6 Chaos Drills
+## 4. Android Emulator & Real-Device Verification
 
-Executed manually once plumbing is ready (see [six-day-plan.md](file:///Users/svein/dev/dadboard/docs/six-day-plan.md)):
-- **Manual TV Smoke Check (only when TV is unused):** Verify dedicated ADB keypair auth (`192.168.10.87:5555`), overnight standby reachability, and full tablet → `tsugumi` → Altibox NRK1/NRK2/escape flow.
-- **Day 3 Zero-Coaching Usability Check with Dad:** Bifocal mounting height & window glare check, dry-finger tap check, unassisted Oslo ticket check, TV escape, and `✓ Fint, har sett det`.
-- **Days 4–6 Hands-Off Chaos Drills (strictly over cellular / outside LAN):**
-  1. 15-minute apartment breaker pull (router + optional Anchor + tablet wall power) → <3 min hands-free recovery.
-  2. Deliberate broken `TRIAL` bundle (JS throw + infinite loop) & poison JSON → auto-rollback, blacklist, Discord webhook alert.
-  3. 15-minute `tsugumi` / Wi-Fi outage → cached board stays calm and auto-recovers.
-  4. 10-hour overnight cold-TV wake + 23:00–06:30 dark-room check.
-  5. Sister remote edit from Oslo + Day-6 voice-only phone dress rehearsal.
+Because the frozen Supervisor (`info.brage.dadboard.supervisor`) and Android 16 platform policies cannot be verified on the JVM alone:
+
+- **Android 16 Emulator Suite (verified before production handover):**
+  - Full Device Owner handover from `:app` → `:supervisor`, silent OTA install of a newer `:app`, intentional broken/crashing `:app` update + remote repair via a higher `versionCode`, and reboot recovery.
+  - Caught and fixed two real Android 15/16 faults before deployment: `OpsService` `dataSync` FGS rejection at boot (`→ specialUse`) and headless `JobScheduler` holdback after DO handover (`→ SupervisorService` `DeviceAdminService`).
+- **Real-Device Lenovo `TB336FU` & Chaos Drills (see [six-day-plan.md](six-day-plan.md)):**
+  - Verified live: per-version HTTP virtual origin isolation, `:ops` separate-process survival, `PixelCopy` privacy pause on Tier-2 PIN, Device Owner reboot into `LockTask`, live silent APK OTA (`versionCode 4`), live `v7` bundle promotion, live Altibox `KEYCODE_TV` escape + `STREAM_MUSIC` mute/restore, and end-to-end tablet chat with Fixer.
+  - Ongoing/manual checks: 15-minute breaker pull, broken `TRIAL` rollback drill, 15-minute WAN outage recovery, and overnight dark-room + cold-TV check.
