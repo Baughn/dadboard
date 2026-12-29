@@ -6,12 +6,17 @@
       ? window.location.hostname.split(".")[0]
       : "v1";
   var DEBOUNCE_MS = 400;
+  var SUDOKU_DEBOUNCE_MS = 120;
   var IDLE_OVERVIEW_MS = 90000;
   var IDLE_TV_MS = 60000;
   var IDLE_CHAT_MS = 300000;
+  var IDLE_SUDOKU_MS = 900000;
   var TV_LOCK_MS = 2500;
+  var SUDOKU_STORAGE_KEY = "dadboard_sudoku_v1";
 
   var Core = window.DadboardCore;
+  var Sudoku = window.DadboardSudoku || null;
+  var sudokuScriptQueue = {};
   var state = {
     board: {
       generated_at: Math.floor(Date.now() / 1000),
@@ -49,7 +54,24 @@
     chatNotice: null,
     serverHasChat: false,
     voiceAvailable: false,
-    voiceListening: false
+    voiceListening: false,
+    sudoku: {
+      diff: "easy",
+      loading: false,
+      error: null,
+      dayKey: null,
+      puzzle: null,
+      solution: null,
+      values: [],
+      notes: [],
+      undoStack: [],
+      selected: null,
+      pencilMode: false,
+      solved: false,
+      resetArmedUntilMs: 0,
+      notice: null,
+      completedToday: { easy: false, medium: false, hard: false }
+    }
   };
 
   var ZONE_TITLES = {
@@ -57,6 +79,7 @@
     schedule: "I dag & Uken",
     messages: "Meldinger & E-post",
     tv: "TV",
+    sudoku: "Dagens Sudoku",
     chat: "Spør hjelperen"
   };
 
@@ -68,9 +91,10 @@
     return Boolean(bridge() && typeof bridge().sendChat === "function" && state.serverHasChat);
   }
 
-  function debouncedTap() {
+  function debouncedTap(customMs) {
     var now = Date.now();
-    if (now - state.lastTapMs < DEBOUNCE_MS) return false;
+    var windowMs = customMs != null ? customMs : DEBOUNCE_MS;
+    if (now - state.lastTapMs < windowMs) return false;
     state.lastTapMs = now;
     if (bridge() && typeof bridge().onUserTap === "function") {
       try { bridge().onUserTap(); } catch (_) {}
@@ -93,9 +117,10 @@
       state.idleTimer = null;
     }
     if (state.focusZone) {
-      var timeoutMs = state.focusZone === "tv"
-        ? IDLE_TV_MS
-        : (state.focusZone === "chat" ? IDLE_CHAT_MS : IDLE_OVERVIEW_MS);
+      var timeoutMs = IDLE_OVERVIEW_MS;
+      if (state.focusZone === "tv") timeoutMs = IDLE_TV_MS;
+      else if (state.focusZone === "chat") timeoutMs = IDLE_CHAT_MS;
+      else if (state.focusZone === "sudoku") timeoutMs = IDLE_SUDOKU_MS;
       state.idleTimer = setTimeout(function () {
         stopVoiceIfActive();
         state.focusZone = null;
@@ -138,6 +163,16 @@
     }
     if (state.focusZone === "chat") {
       refreshChatStatusDom();
+    }
+    if (state.focusZone === "sudoku" && Sudoku) {
+      var nowMs = now.getTime();
+      var currentDayKey = Sudoku.getLocalDayKey(nowMs, Core.isClockTrusted(nowMs));
+      if (state.sudoku.dayKey && state.sudoku.dayKey !== currentDayKey) {
+        openSudokuDifficulty(state.sudoku.diff);
+      } else if (state.sudoku.resetArmedUntilMs && Date.now() >= state.sudoku.resetArmedUntilMs) {
+        state.sudoku.resetArmedUntilMs = 0;
+        syncSudokuInPlace();
+      }
     }
   }
 
@@ -416,6 +451,473 @@
     );
   }
 
+  function loadSudokuStore() {
+    try {
+      if (typeof window.localStorage === "undefined") return { lastDiff: "easy", days: {} };
+      var raw = window.localStorage.getItem(SUDOKU_STORAGE_KEY);
+      if (!raw) return { lastDiff: "easy", days: {} };
+      var parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return { lastDiff: "easy", days: {} };
+      if (!parsed.days || typeof parsed.days !== "object") parsed.days = {};
+      return parsed;
+    } catch (_) {
+      return { lastDiff: "easy", days: {} };
+    }
+  }
+
+  function saveSudokuStore(store) {
+    try {
+      if (typeof window.localStorage === "undefined") return;
+      var keys = Object.keys(store.days || {}).sort();
+      while (keys.length > 7) {
+        delete store.days[keys.shift()];
+      }
+      window.localStorage.setItem(SUDOKU_STORAGE_KEY, JSON.stringify(store));
+    } catch (_) {}
+  }
+
+  function persistCurrentSudoku() {
+    var sdk = state.sudoku;
+    if (!sdk.dayKey || !sdk.puzzle) return;
+    var store = loadSudokuStore();
+    store.lastDiff = sdk.diff;
+    if (!store.days[sdk.dayKey]) store.days[sdk.dayKey] = {};
+    store.days[sdk.dayKey][sdk.diff] = {
+      puzzle: sdk.puzzle,
+      values: sdk.values.slice(),
+      notes: sdk.notes.slice(),
+      solved: Boolean(sdk.solved)
+    };
+    saveSudokuStore(store);
+    sdk.completedToday[sdk.diff] = Boolean(sdk.solved);
+  }
+
+  function refreshSudokuCompletedToday(dayKey) {
+    var store = loadSudokuStore();
+    var dayData = (store.days && store.days[dayKey]) || {};
+    state.sudoku.completedToday = {
+      easy: Boolean(dayData.easy && dayData.easy.solved),
+      medium: Boolean(dayData.medium && dayData.medium.solved),
+      hard: Boolean(dayData.hard && dayData.hard.solved)
+    };
+  }
+
+  function ensureSudokuBank(diff, onDone) {
+    if (window.DadboardSudokuBanks && typeof window.DadboardSudokuBanks[diff] === "string") {
+      onDone(null, window.DadboardSudokuBanks[diff]);
+      return;
+    }
+    if (sudokuScriptQueue[diff]) {
+      sudokuScriptQueue[diff].push(onDone);
+      return;
+    }
+    var meta = null;
+    for (var i = 0; i < Sudoku.DIFFICULTIES.length; i++) {
+      if (Sudoku.DIFFICULTIES[i].key === diff) meta = Sudoku.DIFFICULTIES[i];
+    }
+    if (!meta || !document.createElement) {
+      onDone(new Error("missing puzzle bank"));
+      return;
+    }
+    sudokuScriptQueue[diff] = [onDone];
+    var script = document.createElement("script");
+    script.src = meta.file;
+    script.onload = function () {
+      var cbs = sudokuScriptQueue[diff] || [];
+      delete sudokuScriptQueue[diff];
+      var bank = window.DadboardSudokuBanks && window.DadboardSudokuBanks[diff];
+      for (var k = 0; k < cbs.length; k++) {
+        cbs[k](bank ? null : new Error("empty bank"), bank || null);
+      }
+    };
+    script.onerror = function () {
+      var cbs = sudokuScriptQueue[diff] || [];
+      delete sudokuScriptQueue[diff];
+      for (var k = 0; k < cbs.length; k++) {
+        cbs[k](new Error("load error"), null);
+      }
+    };
+    (document.head || document.body).appendChild(script);
+  }
+
+  function sudokuDiffLabel(diff) {
+    if (diff === "medium") return "Middels";
+    if (diff === "hard") return "Vanskelig";
+    return "Lett";
+  }
+
+  function openSudokuDifficulty(diff) {
+    if (!Sudoku) {
+      state.sudoku.error = "Sudoku er ikke klar akkurat nå.";
+      syncSudokuInPlace();
+      return;
+    }
+    var targetDiff = (diff === "medium" || diff === "hard") ? diff : "easy";
+    var nowMs = Date.now();
+    var trusted = Core.isClockTrusted(nowMs);
+    var dayKey = Sudoku.getLocalDayKey(nowMs, trusted);
+    refreshSudokuCompletedToday(dayKey);
+
+    state.sudoku.diff = targetDiff;
+    state.sudoku.dayKey = dayKey;
+    state.sudoku.loading = true;
+    state.sudoku.error = null;
+    state.sudoku.resetArmedUntilMs = 0;
+    state.sudoku.notice = null;
+    syncSudokuInPlace();
+
+    ensureSudokuBank(targetDiff, function (err, bankStr) {
+      // Ignore stale callback if user switched difficulty before load completed
+      if (state.sudoku.diff !== targetDiff) return;
+      state.sudoku.loading = false;
+      if (err || !bankStr) {
+        state.sudoku.error = "Kunne ikke åpne dagens Sudoku akkurat nå.";
+        syncSudokuInPlace();
+        return;
+      }
+      var count = Math.floor(bankStr.length / 81);
+      var dailyIdx = Sudoku.getDailyIndex(nowMs, count, trusted);
+      var puzzle = Sudoku.extractPuzzle(bankStr, dailyIdx);
+      var solution = puzzle ? Sudoku.solveSudoku(puzzle) : null;
+      if (!puzzle || !solution) {
+        state.sudoku.error = "Kunne ikke lese dagens brett.";
+        syncSudokuInPlace();
+        return;
+      }
+
+      var store = loadSudokuStore();
+      var saved = store.days && store.days[dayKey] && store.days[dayKey][targetDiff];
+      var values = new Array(81);
+      var notes = new Array(81);
+      var solved = false;
+      if (saved && saved.puzzle === puzzle && Array.isArray(saved.values) && saved.values.length === 81) {
+        for (var i = 0; i < 81; i++) {
+          values[i] = Number(saved.values[i]) || 0;
+          notes[i] = (Array.isArray(saved.notes) && Number(saved.notes[i])) || 0;
+        }
+        solved = Boolean(saved.solved) || Sudoku.isSolved(values, solution);
+      } else {
+        for (var j = 0; j < 81; j++) {
+          values[j] = Number(puzzle.charAt(j)) || 0;
+          notes[j] = 0;
+        }
+      }
+
+      state.sudoku.puzzle = puzzle;
+      state.sudoku.solution = solution;
+      state.sudoku.values = values;
+      state.sudoku.notes = notes;
+      state.sudoku.undoStack = [];
+      state.sudoku.solved = solved;
+      state.sudoku.pencilMode = false;
+      state.sudoku.resetArmedUntilMs = 0;
+      state.sudoku.selected = null;
+      if (!solved) {
+        for (var e = 0; e < 81; e++) {
+          if (values[e] === 0) {
+            state.sudoku.selected = e;
+            break;
+          }
+        }
+      }
+      persistCurrentSudoku();
+      syncSudokuInPlace();
+    });
+  }
+
+  function pushSudokuUndo() {
+    var sdk = state.sudoku;
+    sdk.undoStack.push({
+      values: sdk.values.slice(),
+      notes: sdk.notes.slice()
+    });
+    if (sdk.undoStack.length > 100) {
+      sdk.undoStack.shift();
+    }
+  }
+
+  function handleSudokuDigit(digit) {
+    var sdk = state.sudoku;
+    if (!sdk.puzzle || sdk.loading) return;
+    sdk.resetArmedUntilMs = 0;
+    if (sdk.selected == null) {
+      sdk.notice = "Trykk på en rute i brettet først.";
+      syncSudokuInPlace();
+      return;
+    }
+    var idx = sdk.selected;
+    if (sdk.puzzle.charAt(idx) !== "0") {
+      sdk.notice = "Fast rute — velg en annen rute for å skrive.";
+      syncSudokuInPlace();
+      return;
+    }
+
+    if (sdk.pencilMode) {
+      if (sdk.values[idx] !== 0) {
+        sdk.notice = "Trykk Visk ut hvis du vil legge inn blyantnotater i ruten.";
+        syncSudokuInPlace();
+        return;
+      }
+      pushSudokuUndo();
+      sdk.notes[idx] = (sdk.notes[idx] || 0) ^ (1 << digit);
+      sdk.notice = null;
+      persistCurrentSudoku();
+      syncSudokuInPlace();
+      return;
+    }
+
+    if (sdk.values[idx] === digit && sdk.notes[idx] === 0) {
+      sdk.notice = null;
+      syncSudokuInPlace();
+      return;
+    }
+    pushSudokuUndo();
+    sdk.values[idx] = digit;
+    sdk.notes[idx] = 0;
+    Sudoku.prunePeerNotes(sdk.notes, idx, digit);
+    sdk.solved = Sudoku.isSolved(sdk.values, sdk.solution);
+    sdk.notice = null;
+    persistCurrentSudoku();
+    syncSudokuInPlace();
+  }
+
+  function handleSudokuErase() {
+    var sdk = state.sudoku;
+    if (!sdk.puzzle || sdk.loading) return;
+    sdk.resetArmedUntilMs = 0;
+    if (sdk.selected == null) {
+      sdk.notice = "Trykk på en rute du vil tømme først.";
+      syncSudokuInPlace();
+      return;
+    }
+    var idx = sdk.selected;
+    if (sdk.puzzle.charAt(idx) !== "0") {
+      sdk.notice = "Fast rute kan ikke viskes ut.";
+      syncSudokuInPlace();
+      return;
+    }
+    if (sdk.values[idx] === 0 && sdk.notes[idx] === 0) return;
+    pushSudokuUndo();
+    sdk.values[idx] = 0;
+    sdk.notes[idx] = 0;
+    sdk.solved = false;
+    sdk.notice = null;
+    persistCurrentSudoku();
+    syncSudokuInPlace();
+  }
+
+  function handleSudokuUndo() {
+    var sdk = state.sudoku;
+    if (!sdk.puzzle || !sdk.undoStack.length) return;
+    sdk.resetArmedUntilMs = 0;
+    var prev = sdk.undoStack.pop();
+    sdk.values = prev.values;
+    sdk.notes = prev.notes;
+    sdk.solved = Sudoku.isSolved(sdk.values, sdk.solution);
+    sdk.notice = "Angret siste trekk.";
+    persistCurrentSudoku();
+    syncSudokuInPlace();
+  }
+
+  function handleSudokuHint() {
+    var sdk = state.sudoku;
+    if (!sdk.puzzle || !sdk.solution || sdk.loading) return;
+    sdk.resetArmedUntilMs = 0;
+    if (sdk.solved) return;
+
+    var target = null;
+    if (sdk.selected != null && sdk.puzzle.charAt(sdk.selected) === "0") {
+      var expected = Number(sdk.solution.charAt(sdk.selected));
+      if (sdk.values[sdk.selected] !== expected) {
+        target = sdk.selected;
+      }
+    }
+    if (target == null) {
+      for (var i = 0; i < 81; i++) {
+        if (sdk.puzzle.charAt(i) === "0" && sdk.values[i] !== Number(sdk.solution.charAt(i))) {
+          target = i;
+          break;
+        }
+      }
+    }
+    if (target == null) return;
+
+    pushSudokuUndo();
+    var answer = Number(sdk.solution.charAt(target));
+    sdk.selected = target;
+    sdk.values[target] = answer;
+    sdk.notes[target] = 0;
+    Sudoku.prunePeerNotes(sdk.notes, target, answer);
+    sdk.solved = Sudoku.isSolved(sdk.values, sdk.solution);
+    sdk.notice = sdk.solved ? null : "La inn riktig tall i ruten.";
+    persistCurrentSudoku();
+    syncSudokuInPlace();
+  }
+
+  function handleSudokuReset() {
+    var sdk = state.sudoku;
+    if (!sdk.puzzle || sdk.loading) return;
+    var now = Date.now();
+    if (!sdk.resetArmedUntilMs || now >= sdk.resetArmedUntilMs) {
+      sdk.resetArmedUntilMs = now + 5000;
+      sdk.notice = "Trykk «Trykk igjen» innen 5 sek for å tømme brettet.";
+      syncSudokuInPlace();
+      setTimeout(function () {
+        if (state.sudoku.resetArmedUntilMs && Date.now() >= state.sudoku.resetArmedUntilMs) {
+          state.sudoku.resetArmedUntilMs = 0;
+          if (state.focusZone === "sudoku") syncSudokuInPlace();
+        }
+      }, 5100);
+      return;
+    }
+    sdk.resetArmedUntilMs = 0;
+    pushSudokuUndo();
+    for (var i = 0; i < 81; i++) {
+      sdk.values[i] = Number(sdk.puzzle.charAt(i)) || 0;
+      sdk.notes[i] = 0;
+    }
+    sdk.solved = false;
+    sdk.notice = "Brettet er startet på nytt.";
+    persistCurrentSudoku();
+    syncSudokuInPlace();
+  }
+
+  function renderSudokuHtml() {
+    var sdk = state.sudoku;
+    if (sdk.error) {
+      return '<div id="sudoku-root" class="empty-calm">' + Core.escapeHtml(sdk.error) + '</div>';
+    }
+    if (sdk.loading || !sdk.puzzle) {
+      return '<div id="sudoku-root" class="empty-calm">Laster dagens Sudoku…</div>';
+    }
+
+    var conflicts = Sudoku.findConflicts(sdk.values);
+    var remaining = Sudoku.countRemainingDigits(sdk.values);
+    var sel = sdk.selected;
+    var selDigit = (sel != null && sdk.values[sel] > 0) ? sdk.values[sel] : 0;
+
+    var cellsHtml = "";
+    for (var i = 0; i < 81; i++) {
+      var r = Math.floor(i / 9);
+      var c = i % 9;
+      var val = sdk.values[i];
+      var isGiven = sdk.puzzle.charAt(i) !== "0";
+      var cls = "sdk-cell";
+      if (isGiven) cls += " is-given";
+      if (c === 2 || c === 5) cls += " box-right";
+      if (r === 2 || r === 5) cls += " box-bottom";
+      if (c === 8) cls += " col-last";
+      if (r === 8) cls += " row-last";
+      if (i === sel) {
+        cls += " is-selected";
+      } else if (selDigit && val === selDigit) {
+        cls += " is-same-digit";
+      } else if (sel != null && Sudoku.isPeer(sel, i)) {
+        cls += " is-peer";
+      }
+      if (conflicts[i]) cls += " is-conflict";
+
+      var inner = "";
+      if (val > 0) {
+        inner = String(val);
+      } else if (sdk.notes[i]) {
+        var mask = sdk.notes[i];
+        var noteParts = '<span class="sdk-notes">';
+        for (var d = 1; d <= 9; d++) {
+          var has = (mask & (1 << d)) !== 0;
+          noteParts += '<span class="sdk-note' + (has && selDigit === d ? " is-match" : "") + '">' + (has ? String(d) : "") + '</span>';
+        }
+        noteParts += '</span>';
+        inner = noteParts;
+      }
+
+      cellsHtml += '<button class="' + cls + '" data-sdk-cell="' + i + '" type="button">' + inner + '</button>';
+    }
+
+    var diffBtns = Sudoku.DIFFICULTIES.map(function (d) {
+      var done = Boolean(sdk.completedToday[d.key]);
+      var active = sdk.diff === d.key;
+      var cls = "sdk-diff-btn" + (active ? " active" : "") + (done ? " is-done" : "");
+      return (
+        '<button class="' + cls + '" data-sdk-diff="' + d.key + '" type="button">' +
+          Core.escapeHtml(d.label + (done ? " ✓" : "")) +
+        '</button>'
+      );
+    }).join("");
+
+    var numBtns = "";
+    for (var n = 1; n <= 9; n++) {
+      var rem = remaining[n];
+      var doneNum = rem <= 0 && !sdk.pencilMode;
+      var nCls = "sdk-num-btn" + (doneNum ? " is-complete" : "") + (sdk.pencilMode ? " is-pencil-on" : "");
+      var subLabel = sdk.pencilMode ? "notat" : (rem > 0 ? (rem + " igjen") : "✓");
+      numBtns += (
+        '<button class="' + nCls + '" data-sdk-digit="' + n + '" type="button">' +
+          '<span>' + n + '</span>' +
+          '<span class="sdk-rem">' + subLabel + '</span>' +
+        '</button>'
+      );
+    }
+
+    var resetArmed = sdk.resetArmedUntilMs && Date.now() < sdk.resetArmedUntilMs;
+    var hasConflicts = Object.keys(conflicts).length > 0;
+    var statusCls = "sdk-status";
+    var statusText = "";
+    if (sdk.solved) {
+      statusCls += " is-solved";
+      statusText = "✓ Flott jobbet! Du løste dagens " + sudokuDiffLabel(sdk.diff).toLowerCase() + "-sudoku.";
+    } else if (sdk.notice) {
+      if (resetArmed) statusCls += " is-warn";
+      statusText = sdk.notice;
+    } else if (hasConflicts) {
+      statusCls += " is-warn";
+      statusText = "To like tall i samme rad, kolonne eller boks er markert.";
+    } else if (sdk.pencilMode) {
+      statusText = "Blyant er på — trykk tall for å sette små notater i ruten.";
+    } else {
+      statusText = "Dagens " + sudokuDiffLabel(sdk.diff) + " · Trykk en rute og deretter et tall.";
+    }
+
+    return (
+      '<div id="sudoku-root" class="sudoku-layout">' +
+        '<div class="sudoku-board-wrap">' +
+          '<div class="sudoku-grid">' + cellsHtml + '</div>' +
+        '</div>' +
+        '<div class="sudoku-panel">' +
+          '<div class="sdk-diff-row">' + diffBtns + '</div>' +
+          '<div class="sdk-numpad">' + numBtns + '</div>' +
+          '<div class="sdk-actions-primary">' +
+            '<button class="sdk-action-btn' + (sdk.pencilMode ? " is-pencil-active" : "") + '" data-sdk-pencil="1" type="button">' +
+              (sdk.pencilMode ? "✏️ Blyant: På" : "✏️ Blyant: Av") +
+            '</button>' +
+            '<button class="sdk-action-btn" data-sdk-erase="1" type="button">⌫ Visk ut</button>' +
+          '</div>' +
+          '<div class="sdk-actions-secondary">' +
+            '<button class="sdk-action-btn" data-sdk-undo="1"' + (sdk.undoStack.length ? "" : " disabled") + ' type="button">↩ Angre</button>' +
+            '<button class="sdk-action-btn" data-sdk-hint="1"' + (sdk.solved ? " disabled" : "") + ' type="button">💡 Hint</button>' +
+            '<button class="sdk-action-btn' + (resetArmed ? " is-reset-armed" : "") + '" data-sdk-reset="1" type="button">' +
+              (resetArmed ? "Trykk igjen" : "↺ På nytt") +
+            '</button>' +
+          '</div>' +
+          '<div class="' + statusCls + '">' + Core.escapeHtml(statusText) + '</div>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function syncSudokuInPlace() {
+    if (state.focusZone !== "sudoku") return false;
+    var el = document.getElementById("focus-content");
+    if (!el) return false;
+    try {
+      el.innerHTML = renderSudokuHtml();
+      return true;
+    } catch (_) {
+      el.innerHTML = '<div id="sudoku-root" class="empty-calm">Kunne ikke vise Sudoku akkurat nå.</div>';
+      return false;
+    }
+  }
+
   function renderAll() {
     renderClockAndNight();
 
@@ -437,6 +939,10 @@
 
     var overviewEl = document.getElementById("overview-grid");
     var focusEl = document.getElementById("focus-shell");
+    var stageEl = document.querySelector && document.querySelector(".focus-stage");
+    if (stageEl) {
+      stageEl.classList.toggle("is-sudoku", state.focusZone === "sudoku");
+    }
 
     if (!state.focusZone) {
       overviewEl.classList.remove("hidden");
@@ -456,6 +962,9 @@
       if (state.focusZone === "chat" && document.getElementById("chat-composer")) {
         return syncChatInPlace();
       }
+      if (state.focusZone === "sudoku" && document.getElementById("sudoku-root")) {
+        return true;
+      }
       var okFocus = renderBoundary("focus-content", function () {
         if (state.focusZone === "situations") {
           return renderSituationsHtml(2, state.focusPage) + renderPager((state.board.situations || []).length, 2);
@@ -465,6 +974,9 @@
         }
         if (state.focusZone === "messages") {
           return renderMessagesHtml(2, state.focusPage, true) + renderPager((state.board.messages || []).length, 2);
+        }
+        if (state.focusZone === "sudoku") {
+          return renderSudokuHtml();
         }
         if (state.focusZone === "chat") {
           return renderChatFullHtml(state.focusPage);
@@ -543,6 +1055,31 @@
         ev.preventDefault();
         submitChat();
       }
+      return;
+    }
+    if (state.focusZone === "sudoku" && state.sudoku.puzzle && !state.sudoku.loading) {
+      if (ev.key >= "1" && ev.key <= "9") {
+        ev.preventDefault();
+        resetIdleTimer();
+        handleSudokuDigit(Number(ev.key));
+      } else if (ev.key === "Backspace" || ev.key === "Delete" || ev.key === "0") {
+        ev.preventDefault();
+        resetIdleTimer();
+        handleSudokuErase();
+      } else if (ev.key === "ArrowUp" || ev.key === "ArrowDown" || ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+        ev.preventDefault();
+        resetIdleTimer();
+        var cur = state.sudoku.selected != null ? state.sudoku.selected : 0;
+        var r = Math.floor(cur / 9);
+        var c = cur % 9;
+        if (ev.key === "ArrowUp") r = (r + 8) % 9;
+        if (ev.key === "ArrowDown") r = (r + 1) % 9;
+        if (ev.key === "ArrowLeft") c = (c + 8) % 9;
+        if (ev.key === "ArrowRight") c = (c + 1) % 9;
+        state.sudoku.selected = r * 9 + c;
+        state.sudoku.resetArmedUntilMs = 0;
+        syncSudokuInPlace();
+      }
     }
   });
 
@@ -555,7 +1092,15 @@
     }
     var target = ev.target.closest("button");
     if (!target) return;
-    if (!debouncedTap()) return;
+
+    var isFastSudokuTap =
+      target.getAttribute("data-sdk-cell") != null ||
+      target.getAttribute("data-sdk-digit") != null ||
+      target.getAttribute("data-sdk-pencil") != null ||
+      target.getAttribute("data-sdk-erase") != null ||
+      target.getAttribute("data-sdk-undo") != null ||
+      target.getAttribute("data-sdk-hint") != null;
+    if (!debouncedTap(isFastSudokuTap ? SUDOKU_DEBOUNCE_MS : DEBOUNCE_MS)) return;
 
     if (target.id === "btn-back-overview") {
       stopVoiceIfActive();
@@ -574,8 +1119,65 @@
         state.focusZone = focus;
         state.focusPage = 0;
         resetIdleTimer();
-        renderAll();
+        if (focus === "sudoku") {
+          var nowMs = Date.now();
+          var todayKey = Sudoku ? Sudoku.getLocalDayKey(nowMs, Core.isClockTrusted(nowMs)) : "default";
+          var store = loadSudokuStore();
+          var preferredDiff = state.sudoku.puzzle && state.sudoku.dayKey === todayKey
+            ? state.sudoku.diff
+            : (store.lastDiff || "easy");
+          renderAll();
+          if (!state.sudoku.puzzle || state.sudoku.dayKey !== todayKey) {
+            openSudokuDifficulty(preferredDiff);
+          } else {
+            refreshSudokuCompletedToday(todayKey);
+            syncSudokuInPlace();
+          }
+        } else {
+          renderAll();
+        }
       }, 90);
+      return;
+    }
+    var sdkDiff = target.getAttribute("data-sdk-diff");
+    if (sdkDiff) {
+      openSudokuDifficulty(sdkDiff);
+      return;
+    }
+    var sdkCell = target.getAttribute("data-sdk-cell");
+    if (sdkCell != null) {
+      state.sudoku.selected = Number(sdkCell);
+      state.sudoku.resetArmedUntilMs = 0;
+      state.sudoku.notice = null;
+      syncSudokuInPlace();
+      return;
+    }
+    var sdkDigit = target.getAttribute("data-sdk-digit");
+    if (sdkDigit != null) {
+      handleSudokuDigit(Number(sdkDigit));
+      return;
+    }
+    if (target.getAttribute("data-sdk-pencil")) {
+      state.sudoku.pencilMode = !state.sudoku.pencilMode;
+      state.sudoku.resetArmedUntilMs = 0;
+      state.sudoku.notice = null;
+      syncSudokuInPlace();
+      return;
+    }
+    if (target.getAttribute("data-sdk-erase")) {
+      handleSudokuErase();
+      return;
+    }
+    if (target.getAttribute("data-sdk-undo")) {
+      handleSudokuUndo();
+      return;
+    }
+    if (target.getAttribute("data-sdk-hint")) {
+      handleSudokuHint();
+      return;
+    }
+    if (target.getAttribute("data-sdk-reset")) {
+      handleSudokuReset();
       return;
     }
     var delta = target.getAttribute("data-page-delta");

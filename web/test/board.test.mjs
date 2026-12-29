@@ -9,6 +9,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
 import Core from "../app/board.js";
+import Sudoku from "../app/sudoku.js";
 
 test("clock-skew guard switches from relative countdown to literal Norwegian dates when RTC < BUILD_EPOCH", () => {
   // Event: 2026-12-28T12:00:00Z
@@ -86,6 +87,10 @@ test("app.js HTML has zero external CDN dependencies and obeys >=64px / >=80px C
   assert.match(css, /\.rail-tab\s*\{[^}]*min-height:\s*8[0-9]px/);
   assert.match(css, /\.btn-ack\s*\{[^}]*min-height:\s*6[4-9]px/);
   assert.match(css, /\.btn-chat-top\s*\{[^}]*min-height:\s*6[4-9]px/);
+  assert.match(css, /\.btn-sudoku-top\s*\{[^}]*min-height:\s*6[4-9]px/);
+  assert.match(css, /\.sdk-diff-btn\s*\{[^}]*min-height:\s*6[4-9]px/);
+  assert.match(css, /\.sdk-num-btn\s*\{[^}]*min-height:\s*(6[4-9]|7[0-9]|8[0-9])px/);
+  assert.match(css, /\.sdk-action-btn\s*\{[^}]*min-height:\s*6[4-9]px/);
   assert.match(css, /\.btn-chat-send\s*\{[^}]*min-height:\s*6[4-9]px/);
   assert.match(css, /\.btn-chat-voice\s*\{[^}]*min-height:\s*6[4-9]px/);
   assert.match(css, /input,\s*textarea\s*\{[^}]*user-select:\s*text/);
@@ -217,4 +222,210 @@ test("two-phase JSON commit and per-quadrant error boundary in simulated DOM", (
   assert.equal(ackedHashes.length, 1);
   assert.match(elements.get("zone-messages").innerHTML, /Kunne ikke vise dette feltet/);
   assert.match(elements.get("zone-situations").innerHTML, /Oslo-tur 28\. des/);
+});
+
+test("Sudoku puzzle banks contain 5,000 valid unique-solution puzzles per difficulty and zero external URLs", () => {
+  for (const diff of ["easy", "medium", "hard"]) {
+    const filePath = path.join(rootDir, "app", "puzzles", `${diff}.js`);
+    const src = fs.readFileSync(filePath, "utf8");
+    assert.doesNotMatch(src, /https?:\/\//, `${diff}.js must not contain external URLs`);
+    const sandbox = { window: {} };
+    vm.runInNewContext(src, sandbox);
+    const bank = sandbox.window.DadboardSudokuBanks?.[diff];
+    assert.equal(typeof bank, "string");
+    assert.equal(bank.length, 5000 * 81, `${diff}.js must hold exactly 5,000 81-char puzzles`);
+    assert.match(bank, /^[0-9]+$/);
+
+    // Verify start, middle, and end puzzles all have unique solutions and solve cleanly
+    for (const idx of [0, 1, 42, 1234, 2500, 4999]) {
+      const p = Sudoku.extractPuzzle(bank, idx);
+      assert.equal(p.length, 81);
+      assert.equal(Sudoku.hasUniqueSolution(p), true, `${diff}[${idx}] must have unique solution`);
+      const sol = Sudoku.solveSudoku(p);
+      assert.equal(sol.length, 81);
+      assert.equal(Sudoku.isSolved(sol.split("").map(Number), sol), true);
+    }
+  }
+});
+
+test("Sudoku daily index advances deterministically by local calendar date and guards untrusted clocks", () => {
+  const day0 = new Date(2026, 11, 29, 10, 0, 0).getTime();
+  const day1 = new Date(2026, 11, 30, 8, 30, 0).getTime();
+  const day10 = new Date(2027, 0, 8, 22, 15, 0).getTime();
+
+  assert.equal(Sudoku.getLocalDayKey(day0, true), "2026-12-29");
+  assert.equal(Sudoku.getLocalDayKey(day1, true), "2026-12-30");
+  assert.equal(Sudoku.getDailyIndex(day0, 5000, true), 0);
+  assert.equal(Sudoku.getDailyIndex(day1, 5000, true), 1);
+  assert.equal(Sudoku.getDailyIndex(day10, 5000, true), 10);
+
+  // Untrusted RTC falls back cleanly without negative/bogus dates
+  assert.equal(Sudoku.getLocalDayKey(Date.UTC(2020, 0, 1), false), "default");
+  assert.equal(Sudoku.getDailyIndex(Date.UTC(2020, 0, 1), 5000, false), 0);
+});
+
+test("Sudoku conflict detection, peer note pruning, and remaining digit counts", () => {
+  const vals = new Array(81).fill(0);
+  vals[0] = 5;
+  vals[8] = 5; // Same row conflict
+  const conflicts = Sudoku.findConflicts(vals);
+  assert.equal(conflicts[0], true);
+  assert.equal(conflicts[8], true);
+  assert.equal(Boolean(conflicts[1]), false);
+
+  const notes = new Array(81).fill(0);
+  notes[1] = (1 << 5) | (1 << 7); // Same row peer
+  notes[9] = (1 << 5) | (1 << 3); // Same col + box peer
+  notes[80] = (1 << 5);           // Non-peer
+  Sudoku.prunePeerNotes(notes, 0, 5);
+  assert.equal(notes[1], 1 << 7);
+  assert.equal(notes[9], 1 << 3);
+  assert.equal(notes[80], 1 << 5);
+
+  const rem = Sudoku.countRemainingDigits(vals);
+  assert.equal(rem[5], 7);
+  assert.equal(rem[1], 9);
+});
+
+test("Daily Sudoku interactive flow in simulated DOM preserves state across background board sync", () => {
+  const elements = new Map();
+  const mkEl = (id) => ({
+    id,
+    innerHTML: "",
+    textContent: "",
+    classes: new Set(),
+    classList: {
+      add(c) { this._s.add(c); },
+      remove(c) { this._s.delete(c); },
+      toggle(c, f) { if (f) this._s.add(c); else this._s.delete(c); },
+      contains(c) { return this._s.has(c); }
+    }
+  });
+  for (const id of [
+    "night-dim", "ambient-date", "ambient-time", "sync-pill", "tv-status-pill",
+    "btn-open-chat", "rail-tab-chat", "btn-open-sudoku", "rail-tab-sudoku",
+    "overview-grid", "focus-shell", "zone-situations", "zone-schedule",
+    "zone-messages", "zone-tv", "focus-title", "focus-content"
+  ]) {
+    const el = mkEl(id);
+    el.classList._s = el.classes;
+    elements.set(id, el);
+  }
+  const focusStage = mkEl("focus-stage");
+  focusStage.classList._s = focusStage.classes;
+
+  const listeners = {};
+  const storageMap = new Map();
+  let fakeNow = Date.UTC(2026, 11, 29, 14, 0, 0);
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [fakeNow])); }
+    static now() { return fakeNow; }
+  }
+
+  const ctx = {
+    Date: FakeDate,
+    Math, Number, String, Boolean, Array, Object, Error, JSON,
+    Int8Array, Int16Array,
+    location: { hostname: "v8.appassets.dadboard.internal" },
+    setTimeout: (fn, ms) => { if ((ms || 0) <= 500) fn(); return 1; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => { storageMap.set(k, String(v)); }
+    },
+    document: {
+      getElementById: (id) => {
+        if (id === "sudoku-root" && elements.get("focus-content").innerHTML.includes('id="sudoku-root"')) {
+          return { id: "sudoku-root" };
+        }
+        return elements.get(id) || null;
+      },
+      querySelector: (sel) => (sel === ".focus-stage" ? focusStage : null),
+      querySelectorAll: () => [],
+      addEventListener: (type, fn) => {
+        listeners[type] = listeners[type] || [];
+        listeners[type].push(fn);
+      }
+    },
+    Dadboard: {
+      ready: () => {},
+      heartbeat: () => {},
+      ackDataRender: () => {},
+      setNightDim: () => {}
+    }
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInNewContext(fs.readFileSync(path.join(rootDir, "app", "board.js"), "utf8"), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(rootDir, "app", "sudoku.js"), "utf8"), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(rootDir, "app", "puzzles", "easy.js"), "utf8"), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(rootDir, "app", "app.js"), "utf8"), ctx);
+
+  const clickButton = (attrs) => {
+    fakeNow += 500;
+    const btn = {
+      id: attrs.id || "",
+      getAttribute: (k) => (k in attrs ? attrs[k] : null),
+      closest: (sel) => (sel === "button" ? btn : null)
+    };
+    for (const fn of listeners.click || []) {
+      fn({ target: btn });
+    }
+  };
+
+  // Open Sudoku
+  clickButton({ "data-focus": "sudoku" });
+  assert.equal(ctx.DadboardApp.getState().focusZone, "sudoku");
+  assert.equal(focusStage.classList.contains("is-sudoku"), true);
+  assert.match(elements.get("focus-content").innerHTML, /data-sdk-cell="80"/);
+
+  const sdk = ctx.DadboardApp.getState().sudoku;
+  assert.equal(sdk.puzzle.length, 81);
+  assert.equal(sdk.solution.length, 81);
+  const firstEmpty = sdk.selected;
+  assert.equal(sdk.puzzle.charAt(firstEmpty), "0");
+
+  // Use Hint to fill selected empty cell with verified answer
+  clickButton({ "data-sdk-hint": "1" });
+  assert.equal(sdk.values[firstEmpty], Number(sdk.solution.charAt(firstEmpty)));
+  assert.equal(sdk.undoStack.length, 1);
+
+  // Background board sync must NOT wipe Sudoku screen or state
+  const validBoard = {
+    generated_at: 1798550000,
+    content_hash: "aaaa1111bbbb2222cccc3333dddd4444",
+    night_dim_start_hour: 23,
+    night_dim_end_hour: 6,
+    night_dim_end_minute: 30,
+    situations: [], events: [], messages: [], tv_channels: []
+  };
+  assert.equal(ctx.DadboardApp.receiveBoardJson(JSON.stringify(validBoard)), true);
+  assert.equal(ctx.DadboardApp.getState().focusZone, "sudoku");
+  assert.equal(sdk.values[firstEmpty], Number(sdk.solution.charAt(firstEmpty)));
+
+  // Undo restores empty cell
+  clickButton({ "data-sdk-undo": "1" });
+  assert.equal(sdk.values[firstEmpty], 0);
+
+  // Pencil notes toggle & persistence
+  clickButton({ "data-sdk-pencil": "1" });
+  assert.equal(sdk.pencilMode, true);
+  clickButton({ "data-sdk-digit": "4" });
+  assert.equal((sdk.notes[firstEmpty] & (1 << 4)) !== 0, true);
+  clickButton({ "data-sdk-pencil": "1" });
+  assert.equal(sdk.pencilMode, false);
+
+  // Solve entire puzzle via digits & verify completion banner + completedToday badge
+  for (let i = 0; i < 81; i++) {
+    if (sdk.puzzle.charAt(i) === "0") {
+      clickButton({ "data-sdk-cell": String(i) });
+      clickButton({ "data-sdk-digit": sdk.solution.charAt(i) });
+    }
+  }
+  assert.equal(sdk.solved, true);
+  assert.equal(sdk.completedToday.easy, true);
+  assert.match(elements.get("focus-content").innerHTML, /Flott jobbet/);
+  assert.match(elements.get("focus-content").innerHTML, /Lett ✓/);
 });

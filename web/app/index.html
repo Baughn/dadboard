@@ -17,6 +17,7 @@
         <span id="ambient-time" class="ambient-time">13:30</span>
       </div>
       <div class="ambient-right">
+        <button id="btn-open-sudoku" class="btn-sudoku-top" data-focus="sudoku" type="button">▦ Sudoku</button>
         <button id="btn-open-chat" class="btn-chat-top hidden" data-focus="chat" type="button">💬 Spør hjelperen</button>
         <div id="sync-pill" class="sync-pill">Oppdatert</div>
       </div>
@@ -64,6 +65,7 @@
         <button class="rail-tab" data-focus="schedule" type="button">I dag &amp; Uken</button>
         <button class="rail-tab" data-focus="messages" type="button">Meldinger</button>
         <button class="rail-tab" data-focus="tv" type="button">TV</button>
+        <button id="rail-tab-sudoku" class="rail-tab" data-focus="sudoku" type="button">▦ Sudoku</button>
         <button id="rail-tab-chat" class="rail-tab hidden" data-focus="chat" type="button">💬 Hjelper</button>
       </aside>
       <section class="focus-stage">
@@ -77,6 +79,7 @@
   </div>
 
   <script src="board.js"></script>
+  <script src="sudoku.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

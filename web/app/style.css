@@ -201,6 +201,24 @@ button.is-pressed {
   color: #FFFFFF;
 }
 
+.btn-sudoku-top {
+  min-height: 64px;
+  padding: 0 20px;
+  border-radius: 14px;
+  border: 2px solid var(--green);
+  background: var(--green-bg);
+  color: var(--green);
+  font-size: 22px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-sudoku-top:active,
+.btn-sudoku-top.is-pressed {
+  background: var(--green);
+  color: #FFFFFF;
+}
+
 .sync-pill {
   font-size: 20px;
   font-weight: 500;
@@ -682,4 +700,300 @@ button.is-pressed {
   line-height: 1.35;
   color: var(--ink);
   white-space: pre-wrap;
+}
+
+/* Daily Sudoku (NYTimes-style, calm paper high-contrast, 1280x800 exact fit) */
+.focus-stage.is-sudoku {
+  padding: 14px 20px 16px;
+  gap: 12px;
+}
+
+.sudoku-layout {
+  display: flex;
+  align-items: flex-start;
+  gap: 22px;
+  height: 540px;
+  flex: 0 0 auto;
+}
+
+.sudoku-board-wrap {
+  flex: 0 0 540px;
+  width: 540px;
+  height: 540px;
+}
+
+.sudoku-grid {
+  width: 540px;
+  height: 540px;
+  display: grid;
+  grid-template-columns: repeat(9, 1fr);
+  grid-template-rows: repeat(9, 1fr);
+  border: 4px solid var(--ink);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #FFFFFF;
+}
+
+.sdk-cell {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-right: 1px solid #C8C0B2;
+  border-bottom: 1px solid #C8C0B2;
+  background: #FFFFFF;
+  color: var(--blue);
+  font-size: 32px;
+  font-weight: 700;
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  position: relative;
+}
+
+.sdk-cell:active,
+.sdk-cell.is-pressed {
+  transform: none;
+  box-shadow: inset 0 0 0 3px var(--blue);
+}
+
+.sdk-cell.box-right {
+  border-right: 3px solid var(--ink);
+}
+
+.sdk-cell.box-bottom {
+  border-bottom: 3px solid var(--ink);
+}
+
+.sdk-cell.col-last {
+  border-right: 0;
+}
+
+.sdk-cell.row-last {
+  border-bottom: 0;
+}
+
+.sdk-cell.is-given {
+  background: #F4F0E8;
+  color: var(--ink);
+  font-weight: 800;
+}
+
+.sdk-cell.is-peer {
+  background: #EEF4FC;
+}
+
+.sdk-cell.is-given.is-peer {
+  background: #E5ECF5;
+}
+
+.sdk-cell.is-same-digit {
+  background: #D6E6FA;
+}
+
+.sdk-cell.is-selected {
+  background: #C3DDFC !important;
+  box-shadow: inset 0 0 0 3px var(--blue);
+  z-index: 2;
+}
+
+.sdk-cell.is-conflict {
+  background: #FBE6DC !important;
+  color: #9C2F1D !important;
+}
+
+.sdk-cell.is-selected.is-conflict {
+  box-shadow: inset 0 0 0 3px #9C2F1D;
+}
+
+.sdk-notes {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(3, 1fr);
+  padding: 2px;
+}
+
+.sdk-note {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--ink-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sdk-note.is-match {
+  color: var(--blue);
+  font-weight: 800;
+}
+
+.sudoku-panel {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 540px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sdk-diff-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.sdk-diff-btn {
+  min-height: 64px;
+  padding: 0 8px;
+  border-radius: 12px;
+  border: 2px solid var(--border);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 20px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sdk-diff-btn.active {
+  background: var(--ink);
+  color: #FFFFFF;
+  border-color: var(--ink);
+}
+
+.sdk-diff-btn.is-done:not(.active) {
+  background: var(--green-bg);
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.sdk-numpad {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.sdk-num-btn {
+  min-height: 72px;
+  padding: 4px 0;
+  border-radius: 14px;
+  border: 2px solid var(--ink);
+  background: #FFFFFF;
+  color: var(--ink);
+  font-size: 30px;
+  font-weight: 800;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.05;
+}
+
+.sdk-num-btn:active,
+.sdk-num-btn.is-pressed {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #FFFFFF;
+}
+
+.sdk-num-btn .sdk-rem {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.sdk-num-btn:active .sdk-rem,
+.sdk-num-btn.is-pressed .sdk-rem {
+  color: #E6EFFA;
+}
+
+.sdk-num-btn.is-complete {
+  background: #F1EFEA;
+  border-color: var(--border);
+  color: #8A8479;
+}
+
+.sdk-num-btn.is-pencil-on {
+  border-color: var(--blue);
+  background: #F5F9FF;
+  color: var(--blue);
+}
+
+.sdk-actions-primary {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+
+.sdk-actions-secondary {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.15fr;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.sdk-action-btn {
+  min-height: 64px;
+  padding: 0 10px;
+  border-radius: 12px;
+  border: 2px solid var(--border);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 19px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sdk-action-btn:disabled {
+  opacity: 0.42;
+}
+
+.sdk-action-btn.is-pencil-active {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #FFFFFF;
+}
+
+.sdk-action-btn.is-reset-armed {
+  background: var(--amber);
+  border-color: var(--amber);
+  color: #FFFFFF;
+}
+
+.sdk-status {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--paper);
+  border: 1.5px solid var(--border);
+  color: var(--ink-muted);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.3;
+  display: flex;
+  align-items: center;
+}
+
+.sdk-status.is-solved {
+  background: var(--green-bg);
+  border-color: var(--green);
+  color: var(--green);
+  font-weight: 700;
+}
+
+.sdk-status.is-warn {
+  background: var(--amber-bg);
+  border-color: #E2BE9A;
+  color: var(--amber);
 }

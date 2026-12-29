@@ -21,7 +21,7 @@ However, a literal 3-size fisheye/hyperbolic zoom backfires for older users:
   - **Viewing distances:** Ambient strip (day/date/clock) ≥36–48px readable from 2.5m; interactive standing touch finishes in **1–2 taps** (avoids "gorilla arm" fatigue).
   - **Touch hygiene:** Tap-only (no swipes, pinch-zoom, long-presses, or hidden scrollbars; large `Neste / Forrige` paging buttons where needed), **≥64–80dp targets**, **≥16dp gutters**, **400ms double-tap debounce**, and unmistakable tactile press animations on fast taps.
 - **State 1 — Calm Overview (Default, 100% Spatial Constancy):**
-  - **Top Ambient Strip:** Large Norwegian day/date/clock (*Mandag 28. des · 14:35*), optional **`💬 Spør hjelperen`** button (left of sync pill, shown only when both APK and server support chat), and quiet sync freshness + bundle version indicator (`v7`).
+  - **Top Ambient Strip:** Large Norwegian day/date/clock (*Mandag 28. des · 14:35*), **`▦ Sudoku`** button (NYTimes-style daily puzzles), optional **`💬 Spør hjelperen`** button (shown only when both APK and server support chat), and quiet sync freshness + bundle version indicator (`v8`).
   - **Fixed 2×2 Grid (~620 × 350 dp per quadrant):**
     1. *Top-Left (Hero):* **Pågående & Viktig** (Ongoing Situations)
     2. *Bottom-Left:* **I dag & Uken** (Today & This Week)
@@ -30,7 +30,7 @@ However, a literal 3-size fisheye/hyperbolic zoom backfires for older users:
 - **State 2 — Focus Sheet (1 tap on any quadrant or `💬 Spør hjelperen`):**
   - Expands that view to ~75% of the screen while keeping the other zones pinned in a **fixed-order landmark rail of large ≥80dp labeled tabs** (never shrunken unreadable mini-widgets).
   - Always displays one identical, prominent return button in the same spot: **`← Tilbake til oversikt`**.
-  - **Self-healing Idle Return:** Smoothly returns to Overview after **90 seconds** idle (**60 seconds** in TV focus, **5 minutes** in Chat focus so Dad has time to compose/read). The board is permanently stateless—he can never leave it stuck in a sub-screen.
+  - **Self-healing Idle Return:** Smoothly returns to Overview after **90 seconds** idle (**60 seconds** in TV focus, **5 minutes** in Chat focus, **15 minutes** in Daily Sudoku so Dad has plenty of time to think, with progress auto-saved in `localStorage`). The board is permanently stateless—he can never leave it stuck in a sub-screen.
 
 ---
 
