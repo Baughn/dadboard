@@ -1,18 +1,22 @@
 package info.brage.dadboard
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import android.os.Build
 import android.os.IBinder
 import android.util.Base64
 import android.util.Log
 import info.brage.dadboard.core.BundleVerifier
+import info.brage.dadboard.core.CornerHoldController
 import info.brage.dadboard.core.TargetResolver
 import info.brage.dadboard.core.WatchdogStateMachine
 import okhttp3.MediaType.Companion.toMediaType
@@ -26,6 +30,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -55,6 +60,7 @@ class OpsService : Service() {
     @Volatile private var lastSlot: String = "FACTORY"
     @Volatile private var lastMode: String = "FACTORY"
     @Volatile private var lastBlacklisted: List<String> = emptyList()
+    @Volatile private var maintenanceReturnFuture: ScheduledFuture<*>? = null
 
     private val uiReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -117,6 +123,14 @@ class OpsService : Service() {
                     val muted = intent.getBooleanExtra("muted", false)
                     postJson("/api/tablet/tv/mute", JSONObject().put("muted", muted).toString())
                 }
+                "maintenance_exit_start" -> {
+                    val durationMs = intent.getLongExtra(
+                        "duration_ms",
+                        CornerHoldController.MAINTENANCE_EXIT_DURATION_MS
+                    ).coerceIn(30_000L, 60 * 60_000L)
+                    startMaintenanceExitTimer(durationMs)
+                }
+                "maintenance_exit_end" -> cancelMaintenanceExitTimer()
             }
         }
     }
@@ -169,6 +183,18 @@ class OpsService : Service() {
         super.onDestroy()
     }
 
+    private fun buildDashboardPendingIntent(): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        }
+        return PendingIntent.getActivity(
+            this,
+            10,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     private fun startForegroundNotification() {
         val channelId = "dadboard_ops"
         val nm = getSystemService(NotificationManager::class.java)
@@ -177,8 +203,73 @@ class OpsService : Service() {
             .setContentTitle("Dadboard")
             .setContentText("Tilkoblet familieoppdatering")
             .setSmallIcon(android.R.drawable.ic_menu_info_details)
+            .setContentIntent(buildDashboardPendingIntent())
             .build()
         startForeground(1, notif)
+    }
+
+    private fun updateOpsNotification(title: String, text: String) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            val notif = Notification.Builder(this, "dadboard_ops")
+                .setContentTitle(title)
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.ic_menu_info_details)
+                .setOngoing(true)
+                .setContentIntent(buildDashboardPendingIntent())
+                .build()
+            nm.notify(1, notif)
+        } catch (_: Throwable) {}
+    }
+
+    private fun startMaintenanceExitTimer(durationMs: Long) {
+        maintenanceReturnFuture?.cancel(false)
+        val mins = (durationMs / 60_000L).coerceAtLeast(1L)
+        reportOpsLog("kiosk", "maintenance exit started (${mins}m auto-return)")
+        updateOpsNotification(
+            "Dadboard — tavle-modus pauset",
+            "Trykk her for å gå tilbake til tavlen (auto-retur om $mins min)"
+        )
+        maintenanceReturnFuture = scheduler.schedule({
+            reportOpsLog("kiosk", "maintenance exit timeout -> returning to Dadboard")
+            updateOpsNotification(
+                "Dadboard — tilbake til tavlen",
+                "10 minutter har gått — trykk her hvis tavlen ikke åpnet automatisk"
+            )
+            returnToDashboard()
+        }, durationMs, TimeUnit.MILLISECONDS)
+    }
+
+    private fun cancelMaintenanceExitTimer() {
+        val hadTimer = maintenanceReturnFuture != null
+        maintenanceReturnFuture?.cancel(false)
+        maintenanceReturnFuture = null
+        if (hadTimer) {
+            reportOpsLog("kiosk", "returned to Dadboard; maintenance timer cleared")
+        }
+        updateOpsNotification("Dadboard", "Tilkoblet familieoppdatering")
+    }
+
+    private fun returnToDashboard() {
+        try {
+            val pi = buildDashboardPendingIntent()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val opts = ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                pi.send(this, 0, null, null, null, null, opts.toBundle())
+            } else {
+                pi.send()
+            }
+        } catch (t: Throwable) {
+            Log.w("DadboardOps", "PendingIntent return failed: ${t.message}")
+            try {
+                startActivity(Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                })
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun authedReq(path: String): Request.Builder =
@@ -360,7 +451,7 @@ class OpsService : Service() {
             return
         }
         try {
-            val wd = WatchdogStateMachine(File(filesDir, "state.json"))
+            val wd = WatchdogStateMachine(File(filesDir, "state.json"), readOnly = true)
             val manifestResp = client.newCall(authedReq("/api/tablet/manifest").get().build()).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     reportOpsLog("bundle", "manifest fetch failed: HTTP ${resp.code}")

@@ -37,7 +37,8 @@ sealed class WatchdogAction {
  *   then automatically retries knownGood.
  */
 class WatchdogStateMachine(
-    private val stateFile: File? = null
+    private val stateFile: File? = null,
+    private val readOnly: Boolean = false
 ) {
     companion object {
         const val TRIAL_READY_TIMEOUT_MS = 15_000L
@@ -323,7 +324,7 @@ class WatchdogStateMachine(
                 val pSeq = pt.optLong("manifest_seq", 0L)
                 val pAtt = pt.optInt("attempts", 0)
                 if (pVer.isNotEmpty() && pSeq > 0L) {
-                    if (pAtt >= MAX_INTERRUPTED_TRIAL_ATTEMPTS) {
+                    if (!readOnly && pAtt >= MAX_INTERRUPTED_TRIAL_ATTEMPTS) {
                         if (knownGood?.version != pVer && pVer != "factory") {
                             _blacklisted.add(pVer)
                         }
@@ -345,7 +346,7 @@ class WatchdogStateMachine(
                 mode = WatchdogMode.FACTORY
                 active = SlotRef(Slot.FACTORY, "factory", 0L)
             }
-            if (needsPersist) {
+            if (needsPersist && !readOnly) {
                 persistState()
             }
         } catch (_: Exception) {

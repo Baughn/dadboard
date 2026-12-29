@@ -256,4 +256,27 @@ class WatchdogAndCachePropertyTest {
             cacheFile.delete()
         }
     }
+
+    @Test
+    fun readOnlyLoadDoesNotBlacklistRunningThirdTrialOrMutateStateFile(@TempDir tmp: File) {
+        val stateFile = File(tmp, "state.json")
+
+        // Simulate 3rd attempt of a running trial persisted by MainActivity
+        val writer = WatchdogStateMachine(stateFile)
+        writer.startTrial(Slot.SLOT_A, "v8", 8L, 1_000L)
+        WatchdogStateMachine(stateFile).startTrial(Slot.SLOT_A, "v8", 8L, 2_000L)
+        WatchdogStateMachine(stateFile).startTrial(Slot.SLOT_A, "v8", 8L, 3_000L)
+        val beforeText = stateFile.readText()
+
+        // OpsService read-only inspection must NOT blacklist v8 or overwrite state.json
+        val ro = WatchdogStateMachine(stateFile, readOnly = true)
+        assertFalse(ro.blacklistedVersions.contains("v8"))
+        assertEquals(0L, ro.highestSeenSeq)
+        assertEquals(beforeText, stateFile.readText())
+
+        // A real MainActivity restart (readOnly = false) DOES blacklist after 3 interrupted attempts
+        val restarted = WatchdogStateMachine(stateFile, readOnly = false)
+        assertTrue(restarted.blacklistedVersions.contains("v8"))
+        assertEquals(8L, restarted.highestSeenSeq)
+    }
 }

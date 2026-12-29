@@ -12,6 +12,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -39,6 +41,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.TextView
 import androidx.webkit.WebViewAssetLoader
 import info.brage.dadboard.core.CornerHoldController
 import info.brage.dadboard.core.DataCache
@@ -63,6 +66,8 @@ class MainActivity : Activity() {
     private lateinit var dataCache: DataCache
     private lateinit var cornerHold: CornerHoldController
     private var activeDialog: AlertDialog? = null
+    private var holdHintView: TextView? = null
+    private var exitingToMaintenance = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var voiceListening = false
 
@@ -106,6 +111,7 @@ class MainActivity : Activity() {
             applyActions(watchdog.onTick(now))
             val prevModal = cornerHold.modalState
             cornerHold.onTick(now)
+            updateHoldHint(now)
             if (prevModal != cornerHold.modalState) syncModalUi()
             handler.postDelayed(this, 1000L)
         }
@@ -195,6 +201,20 @@ class MainActivity : Activity() {
         window.insetsController?.let { ic ->
             ic.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
             ic.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!exitingToMaintenance) {
+            if (cornerHold.modalState == RecoveryModalState.TIER2_WIFI_PICKER) {
+                cornerHold.onReturnedToForeground()
+                sendToOps(Intent(ACTION_UI_TO_OPS).apply {
+                    putExtra("event", "maintenance_exit_end")
+                })
+            }
+            try { startLockTask() } catch (_: Throwable) {}
+            hideSystemBars()
         }
     }
 
@@ -298,17 +318,59 @@ class MainActivity : Activity() {
     }
 
     private fun addCornerHoldHotspot() {
+        val density = resources.displayMetrics.density
         val hotspot = View(this).apply {
             setOnTouchListener { _, ev ->
                 when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> cornerHold.onCornerPressDown(SystemClock.elapsedRealtime())
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> cornerHold.onCornerPressUp()
+                    MotionEvent.ACTION_DOWN -> {
+                        val now = SystemClock.elapsedRealtime()
+                        cornerHold.onCornerPressDown(now)
+                        updateHoldHint(now)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        cornerHold.onCornerPressUp()
+                        updateHoldHint(SystemClock.elapsedRealtime())
+                    }
                 }
                 true
             }
         }
-        val sizePx = (72 * resources.displayMetrics.density).toInt()
+        val sizePx = (72 * density).toInt()
         rootLayout.addView(hotspot, FrameLayout.LayoutParams(sizePx, sizePx, Gravity.TOP or Gravity.END))
+
+        val hint = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            val padH = (12 * density).toInt()
+            val padV = (6 * density).toInt()
+            setPadding(padH, padV, padH, padV)
+            background = GradientDrawable().apply {
+                setColor(0xCC1A1A1A.toInt())
+                cornerRadius = 10f * density
+            }
+        }
+        val hintParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END
+        ).apply {
+            topMargin = (14 * density).toInt()
+            marginEnd = (16 * density).toInt()
+        }
+        rootLayout.addView(hint, hintParams)
+        holdHintView = hint
+    }
+
+    private fun updateHoldHint(nowMs: Long) {
+        val hint = holdHintView ?: return
+        val remSec = cornerHold.remainingHoldSeconds(nowMs)
+        if (remSec != null) {
+            hint.text = "Tavle-hjelp… ${remSec}s"
+            hint.visibility = View.VISIBLE
+        } else {
+            hint.visibility = View.GONE
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -443,17 +505,18 @@ class MainActivity : Activity() {
     private fun syncModalUi() {
         activeDialog?.dismiss()
         activeDialog = null
+        updateHoldHint(SystemClock.elapsedRealtime())
         when (cornerHold.modalState) {
             RecoveryModalState.CLOSED -> return
             RecoveryModalState.TIER1_RESTART -> {
                 activeDialog = AlertDialog.Builder(this)
                     .setTitle("Tavle-hjelp")
-                    .setMessage("Vil du starte tavlen på nytt?")
+                    .setMessage("Vil du starte tavlen på nytt, eller åpne Wi-Fi / Android?")
                     .setPositiveButton("Start tavlen på nytt") { _, _ ->
                         cornerHold.dismiss()
                         applyActions(watchdog.rollbackToKnownGood())
                     }
-                    .setNeutralButton("Endre Wi-Fi (PIN)") { _, _ ->
+                    .setNeutralButton("Wi-Fi / Avslutt (PIN)") { _, _ ->
                         cornerHold.openTier2Pin(SystemClock.elapsedRealtime())
                         syncModalUi()
                     }
@@ -464,22 +527,112 @@ class MainActivity : Activity() {
             RecoveryModalState.TIER2_PIN_ENTRY -> {
                 val input = EditText(this).apply {
                     inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                    hint = "4-sifret kode"
+                }
+                val msg = if (cornerHold.lastPinError) {
+                    "Feil kode — prøv igjen."
+                } else {
+                    "Skriv inn kode for Wi-Fi-innstillinger eller midlertidig utgang til Android."
                 }
                 activeDialog = AlertDialog.Builder(this)
                     .setTitle("Skriv inn 4-sifret kode")
+                    .setMessage(msg)
                     .setView(input)
                     .setPositiveButton("OK") { _, _ ->
-                        if (cornerHold.submitPin(input.text.toString(), SystemClock.elapsedRealtime())) {
-                            startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
-                        } else {
-                            cornerHold.dismiss()
-                        }
+                        cornerHold.submitPin(input.text.toString(), SystemClock.elapsedRealtime())
+                        syncModalUi()
+                    }
+                    .setNegativeButton("Avbryt") { _, _ -> cornerHold.dismiss() }
+                    .setOnCancelListener { cornerHold.dismiss() }
+                    .show()
+            }
+            RecoveryModalState.TIER2_ADMIN_MENU -> {
+                activeDialog = AlertDialog.Builder(this)
+                    .setTitle("Midlertidig ut av tavle-modus")
+                    .setMessage(
+                        "Advarsel: Tavle-modus pauses i 10 minutter så du kan endre Wi-Fi eller bruke Android.\n\n" +
+                        "Tavlen låser seg automatisk igjen når du går tilbake til Dadboard, etter 10 minutter, eller ved omstart."
+                    )
+                    .setPositiveButton("Åpne Wi-Fi") { _, _ ->
+                        beginMaintenanceExit(openLauncher = false)
+                    }
+                    .setNeutralButton("Forlat til Android (10 min)") { _, _ ->
+                        beginMaintenanceExit(openLauncher = true)
                     }
                     .setNegativeButton("Avbryt") { _, _ -> cornerHold.dismiss() }
                     .setOnCancelListener { cornerHold.dismiss() }
                     .show()
             }
             RecoveryModalState.TIER2_WIFI_PICKER -> Unit
+        }
+    }
+
+    private fun beginMaintenanceExit(openLauncher: Boolean) {
+        cornerHold.enterMaintenanceExit()
+        exitingToMaintenance = true
+        handler.postDelayed({
+            exitingToMaintenance = false
+            if (hasWindowFocus() && cornerHold.modalState == RecoveryModalState.TIER2_WIFI_PICKER) {
+                cornerHold.onReturnedToForeground()
+                sendToOps(Intent(ACTION_UI_TO_OPS).apply {
+                    putExtra("event", "maintenance_exit_end")
+                })
+                try { startLockTask() } catch (_: Throwable) {}
+                hideSystemBars()
+            }
+        }, 1500L)
+
+        sendToOps(Intent(ACTION_UI_TO_OPS).apply {
+            putExtra("event", "maintenance_exit_start")
+            putExtra("duration_ms", CornerHoldController.MAINTENANCE_EXIT_DURATION_MS)
+        })
+
+        // Exit LockTask BEFORE launching Wi-Fi / Android launcher so Android 16
+        // never silently blocks SystemUI Wi-Fi panels or the stock launcher.
+        try { stopLockTask() } catch (_: Throwable) {}
+
+        val launched = if (openLauncher) {
+            launchOtherHomeLauncher() || launchSettingsFallback(Settings.ACTION_SETTINGS)
+        } else {
+            launchSettingsFallback(Settings.ACTION_WIFI_SETTINGS) ||
+                launchSettingsFallback(Settings.ACTION_SETTINGS)
+        }
+        if (!launched) {
+            exitingToMaintenance = false
+            cornerHold.onReturnedToForeground()
+            sendToOps(Intent(ACTION_UI_TO_OPS).apply {
+                putExtra("event", "maintenance_exit_end")
+            })
+            try { startLockTask() } catch (_: Throwable) {}
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchOtherHomeLauncher(): Boolean {
+        return try {
+            val homeQuery = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val resolved = packageManager.queryIntentActivities(homeQuery, PackageManager.MATCH_DEFAULT_ONLY)
+            val other = resolved.firstOrNull { it.activityInfo?.packageName != packageName } ?: return false
+            val launch = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_HOME)
+                component = ComponentName(other.activityInfo.packageName, other.activityInfo.name)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(launch)
+            true
+        } catch (t: Throwable) {
+            Log.w("DadboardKiosk", "launchOtherHomeLauncher failed: ${t.message}")
+            false
+        }
+    }
+
+    private fun launchSettingsFallback(action: String): Boolean {
+        return try {
+            startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        } catch (t: Throwable) {
+            Log.w("DadboardKiosk", "launchSettings($action) failed: ${t.message}")
+            false
         }
     }
 

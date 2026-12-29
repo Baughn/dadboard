@@ -11,8 +11,8 @@ android {
         applicationId = "info.brage.dadboard"
         minSdk = 31
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.1.3"
+        versionCode = 7
+        versionName = "1.1.4"
 
         // Secrets (tablet_token, bundle_pubkey_spki_b64, tier2_pin) live in assets/config.json,
         // injected after Gradle builds the unsigned APK and before apksigner signs it.
