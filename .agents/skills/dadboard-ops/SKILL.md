@@ -42,9 +42,10 @@ python3 "$CTL" overview --unapproved
 python3 "$CTL" add-situation \
   --title "Kort tittel" \
   --badge "✓ Status" \
-  --reassurance "Rolig forklaring på maks to linjer." \
+  --reassurance "Rolig forklaring på maks tre linjer." \
   --expires 2027-01-21 \
-  --by Familie
+  --by Familie \
+  [--urgent]
 
 python3 "$CTL" add-event \
   --title "Avtale" \
@@ -79,7 +80,7 @@ python3 "$CTL" chat reply "Svar på rolig norsk."
 
 ## Current Board Ordering & Home-Screen Limits
 
-- **Pågående & Viktig (`situations`):** Home tile shows **1** card (more via *Åpne*, 2/page), currently ordered by `expires_at ASC, id DESC` (only `expires_at > now`).
+- **Pågående & Viktig (`situations`):** Home tile shows **1** card (with `Åpne (N)` when more exist; Focus view shows 2/page), ordered by `priority DESC, created_at DESC, id DESC` (only `expires_at > now`). Urgent cards (`priority > 0` or `⚠` badge) stay #1 and render with a calm amber badge (`.badge-warn`).
 - **I dag & Uken (`events`):** Shows events from `-12h` through `+14 days`, ordered by `starts_at ASC`.
 - **Meldinger & E-post (`messages`):** Home tile shows **2** approved cards, ordered by `COALESCE(approved_at, received_at) DESC, received_at DESC, id DESC`.
-- **API latency note:** `GET /api/family/diagnostics` is instant. `GET /api/family/overview` probes TV status over ADB, which can take ~20–40s when the tablet WebSocket is disconnected; `dadboard-ctl.py overview` automatically uses a 45s timeout.
+- **API latency note:** `GET /api/family/diagnostics` is instant. `GET /api/family/overview` fast-fails TV status when the tablet WebSocket is disconnected (and `dadboard-ctl.py overview` still uses a generous timeout for live ADB probes).

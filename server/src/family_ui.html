@@ -73,6 +73,7 @@
         <label>Statusmerke<input name="status_badge" placeholder="✓ Billett er allerede kjøpt" required /></label>
         <label>Beroligende tekst<input name="reassurance" placeholder="Kjøpt av Søster. Alt er ordnet." required /></label>
         <label>Utløper (dato/tid)<input name="expires" type="datetime-local" required /></label>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:8px;"><input name="urgent" type="checkbox" style="width:auto;margin:0;" /> Viktig (vis øverst med gul/oransje merking)</label>
         <button type="submit">Legg til sak</button>
       </form>
     </section>
@@ -143,14 +144,17 @@
       `;
       document.getElementById("tv-status").textContent = "TV-status: " + JSON.stringify(data.tv_status);
 
-      document.getElementById("situations-list").innerHTML = data.all_situations.map(s => `
+      document.getElementById("situations-list").innerHTML = data.all_situations.map(s => {
+        const isWarn = (Number(s.priority) || 0) > 0 || (s.status_badge || "").trim().startsWith("⚠");
+        return `
         <div class="item">
-          <strong>${escapeHtml(s.title)}</strong> — <span class="pill ok">${escapeHtml(s.status_badge)}</span>
+          <strong>${escapeHtml(s.title)}</strong> ${Number(s.priority) > 0 ? '<span class="pill warn">Viktig</span>' : ""} — <span class="pill ${isWarn ? "warn" : "ok"}">${escapeHtml(s.status_badge)}</span>
           <div>${escapeHtml(s.reassurance)}</div>
           <div class="meta">Utløper: ${escapeHtml(fmtTime(s.expires_at))} · ${s.acked_at ? "✓ Pappa har sett (" + escapeHtml(fmtTime(s.acked_at)) + ")" : "Ikke kvittert ennå"}</div>
           <button class="secondary" onclick="delSituation(${Number(s.id)})">Slett</button>
         </div>
-      `).join("") || '<div class="meta">Ingen saker</div>';
+      `;
+      }).join("") || '<div class="meta">Ingen saker</div>';
 
       document.getElementById("events-list").innerHTML = (data.all_events || []).map(ev => `
         <div class="item">
@@ -217,7 +221,8 @@
           title: f.title.value,
           status_badge: f.status_badge.value,
           reassurance: f.reassurance.value,
-          expires_at
+          expires_at,
+          priority: f.urgent && f.urgent.checked ? 1 : 0
         })
       });
       f.reset();

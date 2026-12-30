@@ -429,3 +429,97 @@ test("Daily Sudoku interactive flow in simulated DOM preserves state across back
   assert.match(elements.get("focus-content").innerHTML, /Flott jobbet/);
   assert.match(elements.get("focus-content").innerHTML, /Lett ✓/);
 });
+
+test("urgent situations render calm amber badge-warn and expand buttons show hidden-item counts", () => {
+  const elements = new Map();
+  const mkEl = (id) => {
+    const classes = new Set();
+    return {
+      id,
+      innerHTML: "",
+      textContent: "",
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, f) { if (f) classes.add(c); else classes.delete(c); },
+        contains(c) { return classes.has(c); }
+      }
+    };
+  };
+  for (const id of [
+    "night-dim", "ambient-date", "ambient-time", "sync-pill", "tv-status-pill",
+    "btn-open-chat", "rail-tab-chat", "btn-expand-situations", "btn-expand-messages",
+    "btn-expand-schedule", "overview-grid", "focus-shell", "zone-situations",
+    "zone-schedule", "zone-messages", "zone-tv", "focus-title", "focus-content"
+  ]) {
+    elements.set(id, mkEl(id));
+  }
+
+  const ctx = {
+    Date, Math, Number, String, Boolean, Array, Object, Error, JSON,
+    location: { hostname: "v9.appassets.dadboard.internal" },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    document: {
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    },
+    DadboardCore: Core,
+    DadboardSudoku: Sudoku,
+    Dadboard: {
+      ready: () => {},
+      heartbeat: () => {},
+      ackDataRender: () => {},
+      ackItem: () => {},
+      triggerTv: () => {}
+    }
+  };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(rootDir, "app", "app.js"), "utf8"), ctx);
+
+  // Two situations (first urgent via priority=1), three messages -> Åpne (2) and Åpne (3)
+  const board = {
+    generated_at: 1798632000,
+    content_hash: "11112222333344445555666677778888",
+    night_dim_start_hour: 23,
+    night_dim_end_hour: 6,
+    night_dim_end_minute: 30,
+    situations: [
+      { id: 10, title: "Viktig beskjed", status_badge: "⚠ Sjekk dette", reassurance: "Rolig tekst.", priority: 1, acked_at: null },
+      { id: 11, title: "Vanlig sak", status_badge: "✓ Ordnet", reassurance: "Alt OK.", priority: 0, acked_at: null }
+    ],
+    events: [
+      { id: 1, title: "Avtale 1", starts_at: 1798640000, notes: "" }
+    ],
+    messages: [
+      { id: 1, sender: "A", summary: "1", acked_at: null },
+      { id: 2, sender: "B", summary: "2", acked_at: null },
+      { id: 3, sender: "C", summary: "3", acked_at: null }
+    ],
+    tv_channels: []
+  };
+  assert.equal(ctx.DadboardApp.receiveBoardJson(JSON.stringify(board)), true);
+  assert.match(elements.get("zone-situations").innerHTML, /card-sit-warn/);
+  assert.match(elements.get("zone-situations").innerHTML, /badge-warn/);
+  assert.equal(elements.get("btn-expand-situations").textContent, "Åpne (2)");
+  assert.equal(elements.get("btn-expand-messages").textContent, "Åpne (3)");
+  assert.equal(elements.get("btn-expand-schedule").textContent, "Åpne");
+
+  // Routine situation renders badge-ok and single item drops count
+  const board2 = {
+    ...board,
+    content_hash: "99998888777766665555444433332222",
+    situations: [board.situations[1]],
+    messages: board.messages.slice(0, 2)
+  };
+  assert.equal(ctx.DadboardApp.receiveBoardJson(JSON.stringify(board2)), true);
+  assert.doesNotMatch(elements.get("zone-situations").innerHTML, /card-sit-warn/);
+  assert.match(elements.get("zone-situations").innerHTML, /badge-ok/);
+  assert.equal(elements.get("btn-expand-situations").textContent, "Åpne");
+  assert.equal(elements.get("btn-expand-messages").textContent, "Åpne");
+});

@@ -264,7 +264,7 @@ button.is-pressed {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
   flex: 0 0 auto;
 }
 
@@ -300,10 +300,15 @@ button.is-pressed {
   background: var(--paper);
   border: 2px solid #C8DFD0;
   border-radius: 14px;
-  padding: 10px 16px;
+  padding: 8px 14px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
+}
+
+.card-sit-warn {
+  border-color: #E3BE94;
+  background: #FFFDF9;
 }
 
 .sit-top {
@@ -314,17 +319,31 @@ button.is-pressed {
 }
 
 .sit-title {
-  font-size: 26px;
+  font-size: 24px;
+  line-height: 1.15;
   font-weight: 700;
 }
 
 .badge-ok {
   display: inline-block;
-  padding: 6px 14px;
+  padding: 4px 12px;
   border-radius: 10px;
   background: var(--green-bg);
   color: var(--green);
-  font-size: 22px;
+  font-size: 20px;
+  line-height: 1.2;
+  font-weight: 700;
+}
+
+.badge-warn {
+  display: inline-block;
+  padding: 4px 12px;
+  border-radius: 10px;
+  background: var(--amber-bg);
+  color: var(--amber);
+  border: 1.5px solid #E3BE94;
+  font-size: 20px;
+  line-height: 1.2;
   font-weight: 700;
 }
 
@@ -339,8 +358,23 @@ button.is-pressed {
 }
 
 .sit-reassurance {
-  font-size: 22px;
+  font-size: 20px;
+  line-height: 1.22;
   color: var(--ink-muted);
+}
+
+.overview-grid .sit-reassurance {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.overview-grid .q-messages .row-sub {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .btn-ack {

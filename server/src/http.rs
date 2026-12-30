@@ -718,6 +718,8 @@ struct CreateSituationReq {
     status_badge: String,
     reassurance: String,
     expires_at: i64,
+    #[serde(default)]
+    priority: i64,
 }
 
 async fn family_create_situation(
@@ -735,6 +737,7 @@ async fn family_create_situation(
                 reassurance: req.reassurance,
                 expires_at: req.expires_at,
                 created_by: family_user(&headers),
+                priority: req.priority,
             },
             now,
         )

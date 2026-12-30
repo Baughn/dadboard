@@ -99,8 +99,9 @@ def cmd_overview(args):
     for idx, s in enumerate(sits, 1):
         ack = "acked" if s.get("acked_at") else "NEW"
         vis = "HOME" if idx == 1 else "open"
+        pri = ",URGENT" if (s.get("priority") or 0) > 0 else ""
         print(
-            f"  #{s['id']} [{vis},{ack}] {s['title']} | {s['status_badge']} "
+            f"  #{s['id']} [{vis},{ack}{pri}] {s['title']} | {s['status_badge']} "
             f"(expires {fmt_ts(s.get('expires_at'))})"
         )
         print(f"      {s.get('reassurance', '')}")
@@ -128,9 +129,9 @@ def cmd_overview(args):
 
 
 def cmd_add_situation(args):
-    if len(args.reassurance) > 105:
+    if len(args.reassurance) > 140:
         print(
-            f"WARNING: reassurance is {len(args.reassurance)} chars (>105 may clip the ack button on 1280x800 dp)",
+            f"WARNING: reassurance is {len(args.reassurance)} chars (>140 may truncate on overview)",
             file=sys.stderr,
         )
     payload = {
@@ -138,6 +139,7 @@ def cmd_add_situation(args):
         "status_badge": args.badge,
         "reassurance": args.reassurance,
         "expires_at": parse_ts(args.expires, default_time="23:00"),
+        "priority": 1 if args.urgent else 0,
     }
     headers = {"Remote-User": args.by} if args.by else {}
     _, res, _ = api_request("POST", "/api/family/situations", payload=payload, headers=headers)
@@ -276,6 +278,7 @@ def main():
     sp.add_argument("--reassurance", required=True)
     sp.add_argument("--expires", required=True, help="YYYY-MM-DD, ISO datetime, or unix ts")
     sp.add_argument("--by", default="Familie")
+    sp.add_argument("--urgent", action="store_true", help="Pin above routine items with calm amber badge")
     sp.set_defaults(func=cmd_add_situation)
 
     sp = sub.add_parser("add-event", help="Create an I dag & Uken calendar event")

@@ -159,16 +159,23 @@ async fn cmd_serve() -> Result<()> {
         None
     };
 
-    let adb_target = std::env::var("DADBOARD_ADB_TARGET")
+    let explicit_adb_target = std::env::var("DADBOARD_ADB_TARGET")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or(tunnel_target);
+        .filter(|s| !s.trim().is_empty());
+    let (adb_target, required_tunnel) = match explicit_adb_target {
+        Some(target) => (Some(target), None),
+        None => match tunnel_target {
+            Some(target) => (Some(target), Some(tunnel.clone())),
+            None => (None, None),
+        },
+    };
 
     let transport: Arc<dyn AdbTransport> = match adb_target {
         Some(target) => Arc::new(CliAdbTransport {
             adb_bin: std::env::var("DADBOARD_ADB_BIN").unwrap_or_else(|_| "adb".to_string()),
             target,
             adb_home: std::env::var("DADBOARD_ADB_HOME").ok(),
+            required_tunnel,
         }),
         None => Arc::new(DisabledAdbTransport),
     };

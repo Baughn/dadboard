@@ -35,16 +35,24 @@ pub trait AdbTransport: Send + Sync {
     }
 }
 
-/// Real local `adb` CLI transport (used on a wired LAN Anchor or manual dev test).
+/// Real local `adb` CLI transport (used on a wired LAN Anchor or loopback WS tunnel).
 pub struct CliAdbTransport {
     pub adb_bin: String,
     pub target: String,
     pub adb_home: Option<String>,
+    /// When using the tablet WebSocket loopback tunnel, fail fast if the tablet is disconnected
+    /// instead of stalling on multi-attempt `adb` timeouts.
+    pub required_tunnel: Option<Arc<crate::tunnel::TunnelHub>>,
 }
 
 #[async_trait]
 impl AdbTransport for CliAdbTransport {
     async fn shell(&self, cmd: &str) -> Result<String> {
+        if let Some(tunnel) = &self.required_tunnel {
+            if !tunnel.is_tablet_connected() {
+                bail!("tablet tunnel offline");
+            }
+        }
         let out = self.run_adb_shell(cmd).await;
         if let Err(err) = &out {
             let msg = err.to_string();
@@ -62,6 +70,11 @@ impl AdbTransport for CliAdbTransport {
     }
 
     async fn reboot(&self) -> Result<()> {
+        if let Some(tunnel) = &self.required_tunnel {
+            if !tunnel.is_tablet_connected() {
+                bail!("tablet tunnel offline");
+            }
+        }
         let mut command = tokio::process::Command::new(&self.adb_bin);
         if let Some(home) = &self.adb_home {
             command.env("HOME", home);
@@ -79,6 +92,11 @@ impl AdbTransport for CliAdbTransport {
     }
 
     async fn reset_connection(&self) -> Result<()> {
+        if let Some(tunnel) = &self.required_tunnel {
+            if !tunnel.is_tablet_connected() {
+                bail!("tablet tunnel offline");
+            }
+        }
         let mut disc = tokio::process::Command::new(&self.adb_bin);
         if let Some(home) = &self.adb_home {
             disc.env("HOME", home);
@@ -308,9 +326,16 @@ impl TvController {
                 .await
                 .context("mute STREAM_MUSIC volume to 0")
             {
-                if let Some(db) = &self.db {
-                    let _ = db.clear_voice_mute_volume();
-                }
+                // `--set 0` may have applied on the TV box before timing out/disconnecting.
+                // Attempt immediate restore; keep the persisted DB row if restore fails so
+                // reconnect/startup can still recover the saved volume.
+                let _ = restore_volume_inner(
+                    &*self.transport,
+                    self.db.as_deref(),
+                    &mut st,
+                    restore_vol,
+                )
+                .await;
                 return Err(err);
             }
 
@@ -377,14 +402,20 @@ impl TvController {
     }
 
     async fn read_status_inner(&self) -> TvStatus {
-        let power = self
+        let power = match self
             .transport
             .shell("dumpsys power | grep mWakefulness=")
-            .await;
-        if let Ok(p) = &power {
-            if p.contains("Asleep") || p.contains("Dozing") {
-                return TvStatus::Standby;
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                return TvStatus::Unreachable {
+                    detail: err.to_string(),
+                };
             }
+        };
+        if power.contains("Asleep") || power.contains("Dozing") {
+            return TvStatus::Standby;
         }
         match self
             .transport
@@ -675,5 +706,70 @@ mod tests {
         assert_eq!(fresh_ctrl.recover_pending_voice_mute().await.unwrap(), Some(11));
         assert_eq!(db.load_voice_mute_volume().unwrap(), None);
         assert!(mock.commands.lock().unwrap().last().unwrap().contains("--set 11"));
+    }
+
+    struct FailOnCmdAdb {
+        fail_substr: StdMutex<Option<String>>,
+        commands: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl AdbTransport for FailOnCmdAdb {
+        async fn shell(&self, cmd: &str) -> Result<String> {
+            self.commands.lock().unwrap().push(cmd.to_string());
+            if let Some(sub) = self.fail_substr.lock().unwrap().as_deref() {
+                if cmd.contains(sub) {
+                    bail!("injected timeout on {sub}");
+                }
+            }
+            if cmd.contains("mWakefulness") {
+                return Ok("mWakefulness=Awake".to_string());
+            }
+            if cmd.contains("--get") {
+                return Ok("volume is 8 in range [0..15]".to_string());
+            }
+            Ok(String::new())
+        }
+
+        async fn reboot(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn status_short_circuits_when_power_probe_fails() {
+        let adb = Arc::new(FailOnCmdAdb {
+            fail_substr: StdMutex::new(Some("mWakefulness".to_string())),
+            commands: StdMutex::new(Vec::new()),
+        });
+        let ctrl = TvController::with_timings(adb.clone(), Duration::from_millis(0), Duration::from_millis(0));
+        assert!(matches!(ctrl.status().await, TvStatus::Unreachable { .. }));
+        let cmds = adb.commands.lock().unwrap().clone();
+        assert_eq!(cmds.len(), 1, "should not run ResumedActivity after power probe fails");
+    }
+
+    #[tokio::test]
+    async fn failed_mute_set_attempts_restore_and_keeps_db_row_if_restore_fails() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+
+        // Case 1: `--set 0` fails AND restore `--set 8` also fails -> DB row stays persisted for recovery
+        let adb = Arc::new(FailOnCmdAdb {
+            fail_substr: StdMutex::new(Some("--set".to_string())),
+            commands: StdMutex::new(Vec::new()),
+        });
+        let ctrl = TvController::with_timings(adb.clone(), Duration::from_millis(0), Duration::from_millis(0))
+            .with_db(db.clone());
+        assert!(ctrl.set_voice_mute(true).await.is_err());
+        assert_eq!(db.load_voice_mute_volume().unwrap(), Some(8));
+        let cmds = adb.commands.lock().unwrap().clone();
+        assert!(cmds.iter().any(|c| c.contains("--set 0")));
+        assert!(cmds.iter().any(|c| c.contains("--set 8")));
+
+        // Case 2: `--set 0` fails, but restore `--set 8` succeeds -> DB row is cleared
+        *adb.fail_substr.lock().unwrap() = Some("--set 0".to_string());
+        adb.commands.lock().unwrap().clear();
+        assert!(ctrl.set_voice_mute(true).await.is_err());
+        assert_eq!(db.load_voice_mute_volume().unwrap(), None);
+        assert!(adb.commands.lock().unwrap().iter().any(|c| c.contains("--set 8")));
     }
 }

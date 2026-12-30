@@ -190,6 +190,12 @@
     }
   }
 
+  function isUrgentSituation(s) {
+    if (!s) return false;
+    if (Number(s.priority) > 0) return true;
+    return typeof s.status_badge === "string" && s.status_badge.trim().indexOf("⚠") === 0;
+  }
+
   function renderSituationsHtml(limit, page) {
     var list = state.board.situations || [];
     if (!list.length) {
@@ -202,13 +208,14 @@
         throw new Error("invalid situation item");
       }
       var acked = Boolean(s.acked_at);
+      var urgent = isUrgentSituation(s);
       return (
-        '<div class="card-sit">' +
+        '<div class="card-sit' + (urgent ? " card-sit-warn" : "") + '">' +
           '<div class="sit-top">' +
             '<span class="sit-title">' + Core.escapeHtml(s.title) + '</span>' +
             (acked ? "" : '<span class="badge-new">NY</span>') +
           '</div>' +
-          '<div><span class="badge-ok">' + Core.escapeHtml(s.status_badge) + '</span></div>' +
+          '<div><span class="' + (urgent ? "badge-warn" : "badge-ok") + '">' + Core.escapeHtml(s.status_badge) + '</span></div>' +
           '<div class="sit-reassurance">' + Core.escapeHtml(s.reassurance || "") + '</div>' +
           '<button class="btn-ack ' + (acked ? "acked" : "") + '" data-ack-kind="situation" data-ack-id="' + s.id + '" type="button">' +
             (acked ? "✓ Sett" : "✓ Fint, har sett det") +
@@ -947,6 +954,15 @@
     if (!state.focusZone) {
       overviewEl.classList.remove("hidden");
       focusEl.classList.add("hidden");
+      var sitCount = (state.board.situations || []).length;
+      var msgCount = (state.board.messages || []).length;
+      var evCount = (state.board.events || []).length;
+      var expSit = document.getElementById("btn-expand-situations");
+      if (expSit) expSit.textContent = sitCount > 1 ? ("Åpne (" + sitCount + ")") : "Åpne";
+      var expMsg = document.getElementById("btn-expand-messages");
+      if (expMsg) expMsg.textContent = msgCount > 2 ? ("Åpne (" + msgCount + ")") : "Åpne";
+      var expEv = document.getElementById("btn-expand-schedule");
+      if (expEv) expEv.textContent = evCount > 3 ? ("Åpne (" + evCount + ")") : "Åpne";
       var ok1 = renderBoundary("zone-situations", function () { return renderSituationsHtml(1, 0); });
       var ok2 = renderBoundary("zone-schedule", function () { return renderScheduleHtml(3, 0); });
       var ok3 = renderBoundary("zone-messages", function () { return renderMessagesHtml(2, 0, false); });

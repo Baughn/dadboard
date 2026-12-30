@@ -17,6 +17,8 @@ pub struct Situation {
     pub created_by: String,
     pub created_at: i64,
     pub acked_at: Option<i64>,
+    #[serde(default)]
+    pub priority: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -26,6 +28,8 @@ pub struct NewSituation {
     pub reassurance: String,
     pub expires_at: i64,
     pub created_by: String,
+    #[serde(default)]
+    pub priority: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,7 +183,8 @@ impl Database {
                 expires_at INTEGER NOT NULL,
                 created_by TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
-                acked_at INTEGER
+                acked_at INTEGER,
+                priority INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS events (
@@ -284,6 +289,17 @@ impl Database {
         if !msg_cols.iter().any(|col| col == "approved_at") {
             conn.execute("ALTER TABLE messages ADD COLUMN approved_at INTEGER", [])?;
         }
+        let sit_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(situations)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !sit_cols.iter().any(|col| col == "priority") {
+            conn.execute(
+                "ALTER TABLE situations ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
 
         // Seed default Norwegian TV channels if table is empty
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM tv_channels", [], |r| r.get(0))?;
@@ -317,15 +333,16 @@ impl Database {
         }
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO situations (title, status_badge, reassurance, expires_at, created_by, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO situations (title, status_badge, reassurance, expires_at, created_by, created_at, priority)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 input.title.trim(),
                 input.status_badge.trim(),
                 input.reassurance.trim(),
                 input.expires_at,
                 input.created_by.trim(),
-                now
+                now,
+                input.priority
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -338,6 +355,7 @@ impl Database {
             created_by: input.created_by.trim().to_string(),
             created_at: now,
             acked_at: None,
+            priority: input.priority,
         })
     }
 
@@ -350,8 +368,8 @@ impl Database {
     pub fn list_all_situations(&self) -> Result<Vec<Situation>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, title, status_badge, reassurance, expires_at, created_by, created_at, acked_at
-             FROM situations ORDER BY expires_at ASC, id DESC",
+            "SELECT id, title, status_badge, reassurance, expires_at, created_by, created_at, acked_at, priority
+             FROM situations ORDER BY priority DESC, created_at DESC, id DESC",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -364,6 +382,7 @@ impl Database {
                     created_by: r.get(5)?,
                     created_at: r.get(6)?,
                     acked_at: r.get(7)?,
+                    priority: r.get(8)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -746,8 +765,8 @@ impl Database {
         let conn = self.conn.lock().unwrap();
 
         let mut sit_stmt = conn.prepare(
-            "SELECT id, title, status_badge, reassurance, expires_at, created_by, created_at, acked_at
-             FROM situations WHERE expires_at > ?1 ORDER BY expires_at ASC, id DESC",
+            "SELECT id, title, status_badge, reassurance, expires_at, created_by, created_at, acked_at, priority
+             FROM situations WHERE expires_at > ?1 ORDER BY priority DESC, created_at DESC, id DESC",
         )?;
         let situations = sit_stmt
             .query_map(params![now], |r| {
@@ -760,6 +779,7 @@ impl Database {
                     created_by: r.get(5)?,
                     created_at: r.get(6)?,
                     acked_at: r.get(7)?,
+                    priority: r.get(8)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1076,6 +1096,7 @@ mod tests {
                     reassurance: "Kjøpt av Søster. Alt er ordnet.".into(),
                     expires_at: now + 3600,
                     created_by: "Svein".into(),
+                    priority: 0,
                 },
                 now,
             )
@@ -1124,6 +1145,59 @@ mod tests {
         assert!(snap_after.situations.is_empty());
     }
 
+    #[test]
+    fn situations_sort_by_priority_then_newest_first() {
+        let db = Database::open_in_memory().unwrap();
+        let now = 1_766_500_000;
+
+        let routine_soon = db
+            .create_situation(
+                &NewSituation {
+                    title: "Routine soon".into(),
+                    status_badge: "✓ OK".into(),
+                    reassurance: "Expires sooner".into(),
+                    expires_at: now + 1000,
+                    created_by: "Familie".into(),
+                    priority: 0,
+                },
+                now,
+            )
+            .unwrap();
+
+        let urgent_later = db
+            .create_situation(
+                &NewSituation {
+                    title: "Urgent long".into(),
+                    status_badge: "⚠ Viktig".into(),
+                    reassurance: "Expires much later".into(),
+                    expires_at: now + 100_000,
+                    created_by: "Familie".into(),
+                    priority: 1,
+                },
+                now + 10,
+            )
+            .unwrap();
+
+        let routine_newer = db
+            .create_situation(
+                &NewSituation {
+                    title: "Routine newer".into(),
+                    status_badge: "✓ Nyere".into(),
+                    reassurance: "Added after urgent".into(),
+                    expires_at: now + 50_000,
+                    created_by: "Familie".into(),
+                    priority: 0,
+                },
+                now + 20,
+            )
+            .unwrap();
+
+        let snap = db.board_snapshot(now + 30, vec![]).unwrap();
+        let ids: Vec<i64> = snap.situations.iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![urgent_later.id, routine_newer.id, routine_soon.id]);
+        assert_eq!(snap.situations[0].priority, 1);
+    }
+
     #[derive(Debug, Clone)]
     enum DbOp {
         AddSituation { ttl_secs: i64 },
@@ -1159,6 +1233,7 @@ mod tests {
                             reassurance: "Alt er ordnet".into(),
                             expires_at: now + ttl_secs,
                             created_by: "Svein".into(),
+                            priority: 0,
                         }, now).unwrap();
                         created_sits.push(s.id);
                     }
