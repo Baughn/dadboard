@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -24,6 +24,7 @@ use crate::diag::{DiagEntry, DiagLog};
 use crate::imap::{
     ImapConfig, ImapSearchRequest, ImapSearchResponse, poll_imap_once, search_imap_emails,
 };
+use crate::sms::looks_like_otp;
 use crate::tunnel::TunnelHub;
 use crate::tv::TvController;
 
@@ -89,6 +90,7 @@ pub struct AppState {
     pub alerts: Arc<Mutex<AlertEngine>>,
     pub alert_sink: Arc<dyn AlertSink>,
     pub tablet_token: String,
+    pub sms_token: Option<String>,
     pub family_contacts: Vec<FamilyContact>,
     pub ws_tx: broadcast::Sender<ServerToTabletMsg>,
 }
@@ -167,6 +169,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/tablet/tv/escape", post(tablet_tv_escape))
         .route("/api/tablet/tv/mute", post(tablet_tv_mute))
         .route("/api/tablet/tv/status", get(tablet_tv_status))
+        // iPhone Shortcuts SMS ingestion (dedicated Bearer token, capped at 16 KiB)
+        .route(
+            "/api/ingest/sms",
+            post(ingest_sms).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .with_state(state)
 }
 
@@ -603,6 +610,90 @@ async fn tablet_tv_mute(
     }
 }
 
+#[derive(Deserialize)]
+struct SmsIngestReq {
+    #[serde(default)]
+    sender: Option<String>,
+    #[serde(alias = "message", alias = "body")]
+    text: String,
+    #[serde(default)]
+    received_at: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct SmsIngestResp {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<i64>,
+}
+
+async fn ingest_sms(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SmsIngestReq>,
+) -> Result<Json<SmsIngestResp>, (StatusCode, String)> {
+    let expected = state.sms_token.as_deref().unwrap_or("");
+    check_tablet_auth(&headers, expected).map_err(|s| (s, "unauthorized".to_string()))?;
+
+    let text = req.text.trim();
+    if text.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty sms text".to_string()));
+    }
+    if text.chars().count() > 4000 {
+        return Err((StatusCode::BAD_REQUEST, "sms text too long".to_string()));
+    }
+
+    let sender_trimmed = req.sender.as_deref().unwrap_or("").trim();
+    let sender: String = if sender_trimmed.is_empty() {
+        "Ukjent avsender".to_string()
+    } else {
+        sender_trimmed.chars().take(200).collect()
+    };
+
+    if looks_like_otp(&sender, text) {
+        state.diag.push("sms", "ignored OTP/auth SMS");
+        return Ok(Json(SmsIngestResp {
+            status: "ignored_otp",
+            id: None,
+        }));
+    }
+
+    let now = Utc::now().timestamp();
+    let received_at = req
+        .received_at
+        .filter(|&ts| (ts - now).abs() <= 86_400)
+        .unwrap_or(now);
+
+    match state
+        .db
+        .ingest_sms_if_new(&sender, text, received_at)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        None => {
+            state.diag.push("sms", "ignored duplicate SMS");
+            Ok(Json(SmsIngestResp {
+                status: "duplicate",
+                id: None,
+            }))
+        }
+        Some(msg) => {
+            state.diag.push(
+                "sms",
+                format!("queued SMS #{} ({} chars)", msg.id, text.chars().count()),
+            );
+            let note = format!(
+                "New SMS #{} arrived and was queued for AI triage (approved = false). Inspect /api/family/overview.",
+                msg.id
+            );
+            state.emit_trigger("new-sms", &note);
+            Ok(Json(SmsIngestResp {
+                status: "queued",
+                id: Some(msg.id),
+            }))
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct FamilyChatResp {
     messages: Vec<ChatMessage>,
@@ -668,6 +759,7 @@ struct FamilyOverview {
     all_messages: Vec<crate::db::BoardMessage>,
     allowed_senders: Vec<AllowedSender>,
     imap_configured: bool,
+    sms_configured: bool,
     telemetry: crate::db::TabletTelemetry,
     tv_status: crate::tv::TvStatus,
 }
@@ -707,6 +799,7 @@ async fn family_overview(State(state): State<Arc<AppState>>) -> Result<Json<Fami
         all_messages,
         allowed_senders,
         imap_configured: state.imap.is_some(),
+        sms_configured: state.sms_token.is_some(),
         telemetry,
         tv_status,
     }))
@@ -1123,6 +1216,7 @@ mod tests {
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
             alert_sink: sink.clone(),
             tablet_token: "super-secret-tablet-token".into(),
+            sms_token: Some("super-secret-sms-token".into()),
             family_contacts: vec![],
             ws_tx,
         });
@@ -1337,6 +1431,7 @@ mod tests {
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
             alert_sink: sink,
             tablet_token: "super-secret-tablet-token".into(),
+            sms_token: Some("super-secret-sms-token".into()),
             family_contacts: vec![],
             ws_tx,
         });
@@ -1450,6 +1545,7 @@ mod tests {
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
             alert_sink: sink,
             tablet_token: "super-secret-tablet-token".into(),
+            sms_token: Some("super-secret-sms-token".into()),
             family_contacts: vec![],
             ws_tx,
         });
@@ -1532,5 +1628,196 @@ mod tests {
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn sms_ingest_enforces_token_filters_otps_dedups_and_emits_trigger() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dadboard-sms-trigger-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let tv = Arc::new(TvController::new(Arc::new(DisabledAdbTransport)));
+        let (ws_tx, _) = broadcast::channel(16);
+        let tunnel = TunnelHub::new(ws_tx.clone());
+        let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let state = Arc::new(AppState {
+            db: db.clone(),
+            tv,
+            tunnel,
+            diag: Arc::new(DiagLog::new()),
+            imap: None,
+            trigger_dir: Some(tmp_dir.clone()),
+            apk_dir: PathBuf::from("/nonexistent-dadboard-apk-test-dir"),
+            alerts: Arc::new(Mutex::new(AlertEngine::new())),
+            alert_sink: sink,
+            tablet_token: "super-secret-tablet-token".into(),
+            sms_token: Some("super-secret-sms-token".into()),
+            family_contacts: vec![],
+            ws_tx,
+        });
+        let app = build_router(state.clone());
+
+        // 1. Tablet token must NOT work on SMS ingest endpoint (separate secret!)
+        let wrong_tok = app
+            .clone()
+            .oneshot(
+                Request::post("/api/ingest/sms")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-tablet-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"sender":"Posten","text":"Pakke klar"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_tok.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. OTP / BankID SMS returns 200 ignored_otp, writes nothing to DB, and emits no trigger
+        let otp_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/ingest/sms")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-sms-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"sender":"BankID","text":"Din engangskode er 482910. Ikke del koden."}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(otp_resp.status(), StatusCode::OK);
+        let otp_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(otp_resp.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(otp_json["status"], "ignored_otp");
+        assert!(db.list_all_messages().unwrap().is_empty());
+        assert!(!tmp_dir.exists(), "OTP must not emit a trigger");
+
+        // 3. Normal SMS is queued unapproved + emits new-sms trigger without private text leak
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/ingest/sms")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-sms-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"sender":"Posten","text":"Pakken din er klar på Coop Extra. Hentekode: 4829."}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_json["status"], "queued");
+        let msg_id = ok_json["id"].as_i64().unwrap();
+
+        let all_msgs = db.list_all_messages().unwrap();
+        assert_eq!(all_msgs.len(), 1);
+        assert_eq!(all_msgs[0].id, msg_id);
+        assert_eq!(all_msgs[0].kind, "sms");
+        assert!(!all_msgs[0].approved);
+
+        // Unapproved SMS never leaks onto board snapshot
+        let snap = db.board_snapshot(Utc::now().timestamp(), vec![]).unwrap();
+        assert!(snap.messages.is_empty());
+
+        let entries: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let trig_json = std::fs::read_to_string(entries[0].path()).unwrap();
+        assert!(trig_json.contains(r#""source":"new-sms""#));
+        assert!(
+            !trig_json.contains("Coop Extra") && !trig_json.contains("4829"),
+            "trigger spool note must not contain private SMS text"
+        );
+
+        // 4. Immediate duplicate is ignored without adding a second row or trigger
+        let dup_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/ingest/sms")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-sms-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"sender":"Posten","text":"Pakken din er klar på Coop Extra. Hentekode: 4829."}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), StatusCode::OK);
+        let dup_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dup_resp.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dup_json["status"], "duplicate");
+        assert_eq!(db.list_all_messages().unwrap().len(), 1);
+
+        // 5. Explicit JSON `"sender": null` falls back to "Ukjent avsender" instead of 422
+        let null_sender = app
+            .oneshot(
+                Request::post("/api/ingest/sms")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-sms-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"sender":null,"text":"Bussen er fem minutter forsinket."}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(null_sender.status(), StatusCode::OK);
+        let msgs = db.list_all_messages().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs.iter().any(|m| m.sender == "Ukjent avsender"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn sms_ingest_fails_closed_when_token_unconfigured() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let tv = Arc::new(TvController::new(Arc::new(DisabledAdbTransport)));
+        let (ws_tx, _) = broadcast::channel(16);
+        let tunnel = TunnelHub::new(ws_tx.clone());
+        let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let state = Arc::new(AppState {
+            db,
+            tv,
+            tunnel,
+            diag: Arc::new(DiagLog::new()),
+            imap: None,
+            trigger_dir: None,
+            apk_dir: PathBuf::from("/nonexistent-dadboard-apk-test-dir"),
+            alerts: Arc::new(Mutex::new(AlertEngine::new())),
+            alert_sink: sink,
+            tablet_token: "super-secret-tablet-token".into(),
+            sms_token: None,
+            family_contacts: vec![],
+            ws_tx,
+        });
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::post("/api/ingest/sms")
+                    .header(header::AUTHORIZATION, "Bearer ")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"sender":"Test","text":"Hei"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

@@ -141,6 +141,10 @@ async fn cmd_serve() -> Result<()> {
     );
     let tablet_token = std::env::var("DADBOARD_TABLET_TOKEN")
         .unwrap_or_else(|_| "dev-tablet-token".to_string());
+    let sms_token = std::env::var("DADBOARD_SMS_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let discord_webhook = std::env::var("DADBOARD_DISCORD_WEBHOOK_URL").ok();
 
     let db = Arc::new(Database::open(&db_path)?);
@@ -209,6 +213,7 @@ async fn cmd_serve() -> Result<()> {
         alerts: alerts.clone(),
         alert_sink: alert_sink.clone(),
         tablet_token,
+        sms_token,
         family_contacts,
         ws_tx: ws_tx.clone(),
     });

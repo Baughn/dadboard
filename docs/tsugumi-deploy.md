@@ -13,6 +13,7 @@
 | `DADBOARD_BIND` | No | `127.0.0.1:8787` — localhost HTTP/WS listener behind Caddy |
 | `DADBOARD_DB` | No | `./dadboard.sqlite` (production: `/var/lib/dadboard/dadboard.sqlite`) |
 | `DADBOARD_TABLET_TOKEN` | Yes | Shared Bearer token authenticating `/api/tablet/*` (tablet `:ops` + `:supervisor`) |
+| `DADBOARD_SMS_TOKEN` | No | Dedicated Bearer token authenticating `POST /api/ingest/sms` (iPhone Shortcuts SMS forwarding; fails closed when unset) |
 | `DADBOARD_DISCORD_WEBHOOK_URL` | No | Direct Discord webhook URL for dead-man heartbeat, trial-blacklist & IMAP alerts |
 | `DADBOARD_ADB_TUNNEL_PORT` | No | Local loopback port (`15555`) bridged over the tablet `:ops` WebSocket to Altibox `:5555` |
 | `DADBOARD_ADB_TARGET` | No | Explicit ADB target (falls back to `127.0.0.1:<DADBOARD_ADB_TUNNEL_PORT>`) |
@@ -47,6 +48,11 @@ dad.brage.info {
 
   # Tablet :ops and :supervisor authenticate with Bearer token
   handle /api/tablet/* {
+    reverse_proxy 127.0.0.1:8787
+  }
+
+  # iPhone Shortcuts SMS ingestion authenticates with dedicated DADBOARD_SMS_TOKEN
+  handle /api/ingest/sms {
     reverse_proxy 127.0.0.1:8787
   }
 

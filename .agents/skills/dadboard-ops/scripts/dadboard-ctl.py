@@ -81,7 +81,8 @@ def cmd_overview(args):
         unapproved = [m for m in data.get("all_messages", []) if not m.get("approved")]
         print(f"Unapproved messages ({len(unapproved)}):")
         for m in unapproved:
-            print(f"  #{m['id']} [{fmt_ts(m.get('received_at'))}] {m.get('sender')} | {m.get('subject')}")
+            kind = m.get("kind", "email")
+            print(f"  #{m['id']} [{kind}] [{fmt_ts(m.get('received_at'))}] {m.get('sender')} | {m.get('subject')}")
             snip = (m.get("summary") or m.get("body") or "").replace("\n", " ")[:200]
             print(f"      {snip}")
         return
@@ -125,7 +126,8 @@ def cmd_overview(args):
     unapproved = [m for m in data.get("all_messages", []) if not m.get("approved")]
     print(f"\nUnapproved Triage Queue ({len(unapproved)}):")
     for m in unapproved:
-        print(f"  #{m['id']} [{fmt_ts(m.get('received_at'))}] {m['sender']} | {m['subject']}")
+        kind = m.get("kind", "email")
+        print(f"  #{m['id']} [{kind}] [{fmt_ts(m.get('received_at'))}] {m['sender']} | {m['subject']}")
 
 
 def cmd_add_situation(args):
@@ -289,8 +291,8 @@ def main():
     sp.add_argument("--by", default="Familie")
     sp.set_defaults(func=cmd_add_event)
 
-    sp = sub.add_parser("add-message", help="Create a family_note or email message")
-    sp.add_argument("--kind", default="family_note", choices=["family_note", "email"])
+    sp = sub.add_parser("add-message", help="Create a family_note, email, or sms message")
+    sp.add_argument("--kind", default="family_note", choices=["family_note", "email", "sms"])
     sp.add_argument("--sender", required=True)
     sp.add_argument("--subject", required=True)
     sp.add_argument("--summary", required=True)

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -64,7 +64,7 @@ pub struct AllowedSender {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardMessage {
     pub id: i64,
-    pub kind: String, // "family_note" | "email"
+    pub kind: String, // "family_note" | "email" | "sms"
     pub sender: String,
     pub subject: String,
     pub summary: String,
@@ -168,7 +168,7 @@ impl Database {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000i64)?;
@@ -199,7 +199,7 @@ impl Database {
 
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kind TEXT NOT NULL CHECK(kind IN ('family_note', 'email')),
+                kind TEXT NOT NULL CHECK(kind IN ('family_note', 'email', 'sms')),
                 sender TEXT NOT NULL,
                 subject TEXT NOT NULL,
                 summary TEXT NOT NULL,
@@ -288,6 +288,60 @@ impl Database {
         }
         if !msg_cols.iter().any(|col| col == "approved_at") {
             conn.execute("ALTER TABLE messages ADD COLUMN approved_at INTEGER", [])?;
+        }
+        let messages_ddl: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ddl) = messages_ddl {
+            if !ddl.contains("'sms'") {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let prev_seq: Option<i64> = tx
+                    .query_row(
+                        "SELECT seq FROM sqlite_sequence WHERE name = 'messages'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                tx.execute_batch(
+                    r#"
+                    CREATE TABLE messages_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        kind TEXT NOT NULL CHECK(kind IN ('family_note', 'email', 'sms')),
+                        sender TEXT NOT NULL,
+                        subject TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        body TEXT NOT NULL,
+                        received_at INTEGER NOT NULL,
+                        approved INTEGER NOT NULL DEFAULT 0,
+                        approved_at INTEGER,
+                        acked_at INTEGER,
+                        external_id TEXT UNIQUE
+                    );
+                    INSERT INTO messages_new (id, kind, sender, subject, summary, body, received_at, approved, approved_at, acked_at, external_id)
+                    SELECT id, kind, sender, subject, summary, body, received_at, approved, approved_at, acked_at, external_id FROM messages;
+                    DROP TABLE messages;
+                    ALTER TABLE messages_new RENAME TO messages;
+                    "#,
+                )?;
+                if let Some(seq) = prev_seq {
+                    let updated = tx.execute(
+                        "UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name = 'messages'",
+                        params![seq],
+                    )?;
+                    if updated == 0 {
+                        tx.execute(
+                            "INSERT INTO sqlite_sequence (name, seq) VALUES ('messages', ?1)",
+                            params![seq],
+                        )?;
+                    }
+                }
+                tx.commit()?;
+            }
         }
         let sit_cols: Vec<String> = conn
             .prepare("PRAGMA table_info(situations)")?
@@ -451,7 +505,7 @@ impl Database {
     }
 
     pub fn create_message_at(&self, input: &NewMessage, now: i64) -> Result<BoardMessage> {
-        if input.kind != "family_note" && input.kind != "email" {
+        if input.kind != "family_note" && input.kind != "email" && input.kind != "sms" {
             bail!("invalid message kind: {}", input.kind);
         }
         if input.summary.trim().is_empty() {
@@ -527,6 +581,62 @@ impl Database {
             return Ok(None);
         }
         self.create_message(input).map(Some)
+    }
+
+    /// Inserts an ingested SMS (`approved = false`) unless an identical `(sender, body)`
+    /// SMS was already stored within ±120 seconds (protects against duplicate Shortcuts triggers).
+    pub fn ingest_sms_if_new(
+        &self,
+        sender: &str,
+        text: &str,
+        received_at: i64,
+    ) -> Result<Option<BoardMessage>> {
+        let sender = sender.trim();
+        let body = text.trim();
+        if body.is_empty() {
+            bail!("sms text cannot be empty");
+        }
+        let sender = if sender.is_empty() {
+            "Ukjent avsender"
+        } else {
+            sender
+        };
+        let subject = format!("SMS fra {sender}");
+        let summary = crate::sms::sms_summary(sender, body);
+
+        let conn = self.conn.lock().unwrap();
+        let dup = conn
+            .query_row(
+                "SELECT 1 FROM messages
+                 WHERE kind = 'sms' AND sender = ?1 AND body = ?2 AND ABS(received_at - ?3) <= 120
+                 LIMIT 1",
+                params![sender, body, received_at],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if dup {
+            return Ok(None);
+        }
+        conn.execute(
+            "INSERT INTO messages (kind, sender, subject, summary, body, received_at, approved, approved_at, external_id)
+             VALUES ('sms', ?1, ?2, ?3, ?4, ?5, 0, NULL, NULL)",
+            params![sender, subject, summary, body, received_at],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(Some(BoardMessage {
+            id,
+            kind: "sms".to_string(),
+            sender: sender.to_string(),
+            subject,
+            summary,
+            body: body.to_string(),
+            received_at,
+            approved: false,
+            approved_at: None,
+            acked_at: None,
+            external_id: None,
+        }))
     }
 
     pub fn update_message_summary(&self, id: i64, summary: &str) -> Result<bool> {
@@ -1435,5 +1545,60 @@ mod tests {
             ids5,
             vec![batch_newer.id, batch_older.id, legacy_id, new_note.id, old_email.id]
         );
+    }
+
+    #[test]
+    fn migrates_legacy_messages_check_constraint_to_allow_sms_and_dedups_window() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL CHECK(kind IN ('family_note', 'email')),
+                sender TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                body TEXT NOT NULL,
+                received_at INTEGER NOT NULL,
+                approved INTEGER NOT NULL DEFAULT 0,
+                approved_at INTEGER,
+                acked_at INTEGER,
+                external_id TEXT UNIQUE
+            );
+            INSERT INTO messages (id, kind, sender, subject, summary, body, received_at, approved, approved_at)
+            VALUES (10, 'family_note', 'Svein', 'Hei', 'Hei', 'Hei', 1798000000, 1, 1798000000);
+            DELETE FROM messages WHERE id = 10;
+            "#,
+        )
+        .unwrap();
+
+        let db = Database::init(conn).unwrap();
+
+        // SMS insert succeeds on migrated table and does NOT reuse deleted id 10
+        let sms = db
+            .ingest_sms_if_new("+4790012345", "Time kl 14 i morgen", 1_798_100_000)
+            .unwrap()
+            .expect("first sms should insert");
+        assert!(sms.id > 10, "expected sqlite_sequence to be preserved (>10), got {}", sms.id);
+        assert_eq!(sms.kind, "sms");
+        assert!(!sms.approved);
+
+        // Unapproved SMS never leaks onto board snapshot
+        let snap = db.board_snapshot(1_798_100_010, vec![]).unwrap();
+        assert!(snap.messages.is_empty());
+
+        // Identical SMS within 120s is deduplicated
+        assert!(
+            db.ingest_sms_if_new("+4790012345", "Time kl 14 i morgen", 1_798_100_060)
+                .unwrap()
+                .is_none()
+        );
+
+        // Identical SMS later (>120s) is accepted as a new message
+        let later = db
+            .ingest_sms_if_new("+4790012345", "Time kl 14 i morgen", 1_798_100_300)
+            .unwrap()
+            .expect("later sms outside dedup window should insert");
+        assert!(later.id > sms.id);
     }
 }

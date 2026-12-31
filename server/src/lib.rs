@@ -4,5 +4,6 @@ pub mod db;
 pub mod diag;
 pub mod http;
 pub mod imap;
+pub mod sms;
 pub mod tunnel;
 pub mod tv;
