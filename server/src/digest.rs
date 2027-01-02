@@ -12,12 +12,15 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::db::{
-    Birthday, BoardSnapshot, Database, TabletTelemetry, oslo_datetime, oslo_offset_secs,
-    upcoming_birthday_occurrence,
+    Birthday, BoardSnapshot, Database, DigestState, TabletTelemetry, oslo_datetime,
+    oslo_offset_secs, upcoming_birthday_occurrence,
 };
 
 const SMTP_IO_TIMEOUT: Duration = Duration::from_secs(20);
+const SMTP_DATA_TERM_TIMEOUT: Duration = Duration::from_secs(300); // RFC 5321 §4.5.3.2.6: up to 5 min
 const FRESH_SCREENSHOT_MAX_AGE_SECS: i64 = 600;
+pub const MAX_WEEKLY_ATTEMPTS: i64 = 3;
+pub const RETRY_BACKOFF_SECS: i64 = 1800; // 30 minutes between retries
 
 #[derive(Debug, Clone)]
 pub struct DigestConfig {
@@ -38,6 +41,16 @@ pub struct DigestSendReport {
     pub recipient_count: usize,
     pub screenshot_attached: bool,
     pub subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SmtpOutcome {
+    Accepted,
+    /// The full DATA block + `\r\n.\r\n` was flushed, then the final reply timed out or dropped.
+    /// Treat as sent to avoid duplicate emails, and surface a warning in logs/state.
+    UncertainAfterData(String),
 }
 
 impl DigestConfig {
@@ -190,8 +203,9 @@ pub fn parse_schedule(raw: &str) -> Result<(Weekday, u32, u32)> {
 }
 
 /// Returns `Some(iso_week_key)` (e.g. `"2027-W01"`) when `now_utc` is on or past the configured
-/// Europe/Oslo weekday+time and that ISO week has not been sent yet.
-pub fn due_week_key(cfg: &DigestConfig, now_utc: i64, last_sent_week: Option<&str>) -> Option<String> {
+/// Europe/Oslo weekday+time, that ISO week has not been sent yet, and the per-week retry cap
+/// (`MAX_WEEKLY_ATTEMPTS = 3`, spaced at least `RETRY_BACKOFF_SECS = 30 min` apart) allows an attempt.
+pub fn due_week_key(cfg: &DigestConfig, now_utc: i64, state: &DigestState) -> Option<String> {
     let oslo_dt = oslo_datetime(now_utc)?;
     if oslo_dt.weekday() != cfg.weekday {
         return None;
@@ -201,8 +215,18 @@ pub fn due_week_key(cfg: &DigestConfig, now_utc: i64, last_sent_week: Option<&st
     }
     let iw = oslo_dt.date().iso_week();
     let key = format!("{:04}-W{:02}", iw.year(), iw.week());
-    if last_sent_week == Some(key.as_str()) {
+    if state.last_sent_week.as_deref() == Some(key.as_str()) {
         return None;
+    }
+    if state.last_attempt_week.as_deref() == Some(key.as_str()) {
+        if state.attempt_count >= MAX_WEEKLY_ATTEMPTS {
+            return None;
+        }
+        if let Some(last_at) = state.last_attempt_at {
+            if now_utc.saturating_sub(last_at) < RETRY_BACKOFF_SECS {
+                return None;
+            }
+        }
     }
     Some(key)
 }
@@ -673,6 +697,12 @@ pub async fn send_weekly_digest_now(
     let telemetry = db.get_telemetry()?;
     let screenshot = db.get_screenshot()?;
 
+    // Record scheduled attempt BEFORE sending, and abort if persistence fails so we can never retry-storm.
+    if let Some(wk) = week_key_to_mark {
+        db.record_digest_attempt(now_utc, wk)
+            .context("persist weekly digest attempt before SMTP send")?;
+    }
+
     let built = build_digest_email(
         &cfg.from_addr,
         &cfg.recipients,
@@ -685,13 +715,30 @@ pub async fn send_weekly_digest_now(
     );
 
     match send_via_smtps(cfg, &built.raw_rfc5322).await {
-        Ok(()) => {
-            let _ = db.record_digest_sent(now_utc, week_key_to_mark);
+        Ok(SmtpOutcome::Accepted) => {
+            db.record_digest_sent(now_utc, week_key_to_mark, None)
+                .context("persist weekly digest sent state")?;
             Ok(DigestSendReport {
                 sent_at: now_utc,
                 recipient_count: cfg.recipients.len(),
                 screenshot_attached: built.screenshot_attached,
                 subject: built.subject,
+                warning: None,
+            })
+        }
+        Ok(SmtpOutcome::UncertainAfterData(detail)) => {
+            let warn = format!(
+                "No final SMTP reply after sending email body ({detail}); counted as sent to avoid duplicates"
+            );
+            tracing::warn!(%warn, "Weekly digest post-DATA reply lost/timed out");
+            db.record_digest_sent(now_utc, week_key_to_mark, Some(&warn))
+                .context("persist uncertain weekly digest sent state")?;
+            Ok(DigestSendReport {
+                sent_at: now_utc,
+                recipient_count: cfg.recipients.len(),
+                screenshot_attached: built.screenshot_attached,
+                subject: built.subject,
+                warning: Some(warn),
             })
         }
         Err(err) => {
@@ -701,7 +748,7 @@ pub async fn send_weekly_digest_now(
     }
 }
 
-async fn send_via_smtps(cfg: &DigestConfig, raw_rfc5322: &[u8]) -> Result<()> {
+async fn send_via_smtps(cfg: &DigestConfig, raw_rfc5322: &[u8]) -> Result<SmtpOutcome> {
     let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls_cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -728,25 +775,29 @@ async fn send_via_smtps(cfg: &DigestConfig, raw_rfc5322: &[u8]) -> Result<()> {
         .context("SMTP TLS handshake timeout")?
         .context("SMTP TLS handshake failed")?;
 
-    smtp_session(
+    smtp_session_with_timeouts(
         tls,
         &cfg.smtp_user,
         &cfg.smtp_pass,
         &cfg.from_addr,
         &cfg.recipients,
         raw_rfc5322,
+        SMTP_IO_TIMEOUT,
+        SMTP_DATA_TERM_TIMEOUT,
     )
     .await
 }
 
-async fn smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
+async fn smtp_session_with_timeouts<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     user: &str,
     pass: &str,
     from_addr: &str,
     recipients: &[String],
     raw_rfc5322: &[u8],
-) -> Result<()> {
+    io_timeout: Duration,
+    data_term_timeout: Duration,
+) -> Result<SmtpOutcome> {
     if recipients.is_empty() {
         bail!("no recipients configured");
     }
@@ -760,13 +811,13 @@ async fn smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     let mut reader = BufReader::new(stream);
-    let (code, text) = read_smtp_reply(&mut reader).await?;
+    let (code, text) = read_smtp_reply(&mut reader, io_timeout).await?;
     if code != 220 {
         bail!("unexpected SMTP greeting ({code}): {text}");
     }
 
-    send_smtp_cmd(&mut reader, "EHLO dadboard.local").await?;
-    let (code, text) = read_smtp_reply(&mut reader).await?;
+    send_smtp_cmd(&mut reader, "EHLO dadboard.local", io_timeout).await?;
+    let (code, text) = read_smtp_reply(&mut reader, io_timeout).await?;
     if code != 250 {
         bail!("EHLO rejected ({code}): {text}");
     }
@@ -777,67 +828,73 @@ async fn smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
     auth_buf.push(0);
     auth_buf.extend_from_slice(pass.as_bytes());
     let auth_b64 = B64.encode(&auth_buf);
-    send_smtp_cmd(&mut reader, &format!("AUTH PLAIN {auth_b64}")).await?;
-    let (code, text) = read_smtp_reply(&mut reader).await?;
+    send_smtp_cmd(&mut reader, &format!("AUTH PLAIN {auth_b64}"), io_timeout).await?;
+    let (code, text) = read_smtp_reply(&mut reader, io_timeout).await?;
     if code != 235 {
         bail!("SMTP AUTH PLAIN failed ({code}): {text}");
     }
 
-    send_smtp_cmd(&mut reader, &format!("MAIL FROM:<{from_addr}>")).await?;
-    let (code, text) = read_smtp_reply(&mut reader).await?;
+    send_smtp_cmd(&mut reader, &format!("MAIL FROM:<{from_addr}>"), io_timeout).await?;
+    let (code, text) = read_smtp_reply(&mut reader, io_timeout).await?;
     if code != 250 {
         bail!("MAIL FROM rejected ({code}): {text}");
     }
 
     for rcpt in recipients {
-        send_smtp_cmd(&mut reader, &format!("RCPT TO:<{rcpt}>")).await?;
-        let (code, text) = read_smtp_reply(&mut reader).await?;
+        send_smtp_cmd(&mut reader, &format!("RCPT TO:<{rcpt}>"), io_timeout).await?;
+        let (code, text) = read_smtp_reply(&mut reader, io_timeout).await?;
         if code != 250 && code != 251 {
             bail!("RCPT TO <{rcpt}> rejected ({code}): {text}");
         }
     }
 
-    send_smtp_cmd(&mut reader, "DATA").await?;
-    let (code, text) = read_smtp_reply(&mut reader).await?;
+    send_smtp_cmd(&mut reader, "DATA", io_timeout).await?;
+    let (code, text) = read_smtp_reply(&mut reader, io_timeout).await?;
     if code != 354 {
         bail!("DATA rejected ({code}): {text}");
     }
 
     // RFC 5321 §4.5.2 dot-stuffing + end-of-data marker
     let stuffed = dot_stuff_crlf(raw_rfc5322);
-    tokio::time::timeout(SMTP_IO_TIMEOUT, reader.get_mut().write_all(&stuffed))
+    tokio::time::timeout(io_timeout, reader.get_mut().write_all(&stuffed))
         .await
         .context("SMTP DATA write timeout")?
         .context("SMTP DATA write failed")?;
-    tokio::time::timeout(SMTP_IO_TIMEOUT, reader.get_mut().write_all(b"\r\n.\r\n"))
+    tokio::time::timeout(io_timeout, reader.get_mut().write_all(b"\r\n.\r\n"))
         .await
         .context("SMTP DATA end timeout")?
         .context("SMTP DATA end failed")?;
-    tokio::time::timeout(SMTP_IO_TIMEOUT, reader.get_mut().flush())
+    tokio::time::timeout(io_timeout, reader.get_mut().flush())
         .await
         .context("SMTP DATA flush timeout")?
         .context("SMTP DATA flush failed")?;
 
-    let (code, text) = read_smtp_reply(&mut reader).await?;
-    if code != 250 {
-        bail!("SMTP message rejected ({code}): {text}");
+    // Wait up to 5 min for final acceptance; if reply times out or drops AFTER full DATA was sent,
+    // treat as sent-with-warning rather than retrying and risking duplicate emails.
+    match read_smtp_reply(&mut reader, data_term_timeout).await {
+        Ok((250, _)) => {
+            let _ = send_smtp_cmd(&mut reader, "QUIT", io_timeout).await;
+            let _ = read_smtp_reply(&mut reader, io_timeout).await;
+            Ok(SmtpOutcome::Accepted)
+        }
+        Ok((code, text)) => {
+            bail!("SMTP message rejected ({code}): {text}");
+        }
+        Err(err) => Ok(SmtpOutcome::UncertainAfterData(err.to_string())),
     }
-
-    let _ = send_smtp_cmd(&mut reader, "QUIT").await;
-    let _ = read_smtp_reply(&mut reader).await;
-    Ok(())
 }
 
 async fn send_smtp_cmd<S: AsyncRead + AsyncWrite + Unpin>(
     reader: &mut BufReader<S>,
     cmd: &str,
+    io_timeout: Duration,
 ) -> Result<()> {
     let line = format!("{cmd}\r\n");
-    tokio::time::timeout(SMTP_IO_TIMEOUT, reader.get_mut().write_all(line.as_bytes()))
+    tokio::time::timeout(io_timeout, reader.get_mut().write_all(line.as_bytes()))
         .await
         .context("SMTP write timeout")?
         .context("SMTP write failed")?;
-    tokio::time::timeout(SMTP_IO_TIMEOUT, reader.get_mut().flush())
+    tokio::time::timeout(io_timeout, reader.get_mut().flush())
         .await
         .context("SMTP flush timeout")?
         .context("SMTP flush failed")?;
@@ -846,12 +903,13 @@ async fn send_smtp_cmd<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn read_smtp_reply<S: AsyncRead + AsyncWrite + Unpin>(
     reader: &mut BufReader<S>,
+    io_timeout: Duration,
 ) -> Result<(u16, String)> {
     let mut lines = Vec::new();
     let mut code_out = None;
     for _ in 0..64 {
         let mut line = String::new();
-        let n = tokio::time::timeout(SMTP_IO_TIMEOUT, reader.read_line(&mut line))
+        let n = tokio::time::timeout(io_timeout, reader.read_line(&mut line))
             .await
             .context("SMTP read timeout")?
             .context("SMTP read failed")?;
@@ -964,13 +1022,43 @@ mod tests {
             .and_utc()
             .timestamp();
 
-        assert_eq!(due_week_key(&cfg, sun_1759, None), None);
-        let wk = due_week_key(&cfg, sun_1800, None).expect("due at Sunday 18:00 CET");
+        let empty = DigestState::default();
+        assert_eq!(due_week_key(&cfg, sun_1759, &empty), None);
+        let wk = due_week_key(&cfg, sun_1800, &empty).expect("due at Sunday 18:00 CET");
         assert_eq!(wk, "2026-W53");
         // Already sent this week -> None
-        assert_eq!(due_week_key(&cfg, sun_1800 + 600, Some(&wk)), None);
+        let sent = DigestState {
+            last_sent_week: Some(wk.clone()),
+            ..Default::default()
+        };
+        assert_eq!(due_week_key(&cfg, sun_1800 + 600, &sent), None);
         // Wrong weekday -> None
-        assert_eq!(due_week_key(&cfg, mon_1900, None), None);
+        assert_eq!(due_week_key(&cfg, mon_1900, &empty), None);
+
+        // Retry cap & 30-minute backoff persisted in SQLite prevent per-minute retry storms
+        let db = Database::open_in_memory().unwrap();
+        // Attempt 1 recorded at 18:00
+        assert_eq!(db.record_digest_attempt(sun_1800, &wk).unwrap(), 1);
+        let st1 = db.get_digest_state().unwrap();
+        // 1 min and 29m59s later -> blocked by 30-min backoff
+        assert_eq!(due_week_key(&cfg, sun_1800 + 60, &st1), None);
+        assert_eq!(due_week_key(&cfg, sun_1800 + RETRY_BACKOFF_SECS - 1, &st1), None);
+        // 30 min later -> attempt 2 allowed
+        assert_eq!(due_week_key(&cfg, sun_1800 + RETRY_BACKOFF_SECS, &st1), Some(wk.clone()));
+        assert_eq!(db.record_digest_attempt(sun_1800 + RETRY_BACKOFF_SECS, &wk).unwrap(), 2);
+        let st2 = db.get_digest_state().unwrap();
+        assert_eq!(due_week_key(&cfg, sun_1800 + RETRY_BACKOFF_SECS + 60, &st2), None);
+        assert_eq!(due_week_key(&cfg, sun_1800 + 2 * RETRY_BACKOFF_SECS, &st2), Some(wk.clone()));
+        // Attempt 3 recorded -> capped at MAX_WEEKLY_ATTEMPTS (3) for rest of the week!
+        assert_eq!(db.record_digest_attempt(sun_1800 + 2 * RETRY_BACKOFF_SECS, &wk).unwrap(), 3);
+        let st3 = db.get_digest_state().unwrap();
+        assert_eq!(due_week_key(&cfg, sun_1800 + 4 * RETRY_BACKOFF_SECS, &st3), None);
+
+        // Next Sunday (new ISO week) resets cleanly and allows attempt 1 again
+        let next_sun_1800 = sun_1800 + 7 * 86_400;
+        let next_wk = due_week_key(&cfg, next_sun_1800, &st3).expect("new week should be due");
+        assert_eq!(next_wk, "2027-W01");
+        assert_eq!(db.record_digest_attempt(next_sun_1800, &next_wk).unwrap(), 1);
     }
 
     #[test]
@@ -1183,16 +1271,90 @@ mod tests {
         });
 
         let client = TcpStream::connect(addr).await.unwrap();
-        smtp_session(
+        let outcome = smtp_session_with_timeouts(
             client,
             "user@example.com",
             "app-pass",
             "user@example.com",
             &["familie@example.com".to_string()],
             b"Subject: Test\r\n\r\nHello\r\n.leading-dot-line\r\nDone",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
         )
         .await
         .unwrap();
+        assert_eq!(outcome, SmtpOutcome::Accepted);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_data_timeout_and_eof_count_as_uncertain_sent_while_explicit_reject_fails() {
+        async fn run_mock(final_action: &'static str) -> Result<SmtpOutcome> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(sock);
+                reader.get_mut().write_all(b"220 mock ESMTP\r\n").await.unwrap();
+                let mut line = String::new();
+                for reply in [
+                    "250 OK\r\n",
+                    "235 Accepted\r\n",
+                    "250 OK\r\n",
+                    "250 OK\r\n",
+                    "354 Go ahead\r\n",
+                ] {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                    reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                }
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == ".\r\n" {
+                        break;
+                    }
+                }
+                match final_action {
+                    "stall" => tokio::time::sleep(Duration::from_millis(250)).await,
+                    "drop" => drop(reader),
+                    "reject" => {
+                        reader
+                            .get_mut()
+                            .write_all(b"421 4.7.0 Try again later\r\n")
+                            .await
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            });
+
+            let client = TcpStream::connect(addr).await.unwrap();
+            let res = smtp_session_with_timeouts(
+                client,
+                "user@example.com",
+                "app-pass",
+                "user@example.com",
+                &["familie@example.com".to_string()],
+                b"Subject: Test\r\n\r\nBody",
+                Duration::from_secs(2),
+                Duration::from_millis(80),
+            )
+            .await;
+            let _ = server.await;
+            res
+        }
+
+        // Timeout after full DATA block -> UncertainAfterData (marks sent, prevents duplicate storm)
+        let stalled = run_mock("stall").await.unwrap();
+        assert!(matches!(stalled, SmtpOutcome::UncertainAfterData(_)));
+
+        // Dropped connection after full DATA block -> UncertainAfterData
+        let dropped = run_mock("drop").await.unwrap();
+        assert!(matches!(dropped, SmtpOutcome::UncertainAfterData(_)));
+
+        // Explicit 421 rejection after DATA -> real Err (eligible for bounded 30-min retry)
+        let rejected = run_mock("reject").await;
+        assert!(rejected.is_err());
     }
 }

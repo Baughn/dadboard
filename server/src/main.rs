@@ -306,12 +306,14 @@ async fn cmd_serve() -> Result<()> {
             loop {
                 interval.tick().await;
                 let now = Utc::now().timestamp();
-                let last_week = state_digest
-                    .db
-                    .get_digest_state()
-                    .ok()
-                    .and_then(|s| s.last_sent_week);
-                let Some(week_key) = due_week_key(&dcfg, now, last_week.as_deref()) else {
+                let digest_state = match state_digest.db.get_digest_state() {
+                    Ok(st) => st,
+                    Err(err) => {
+                        tracing::error!(error = %err, "Failed reading digest_state; skipping weekly digest tick");
+                        continue;
+                    }
+                };
+                let Some(week_key) = due_week_key(&dcfg, now, &digest_state) else {
                     continue;
                 };
                 let online = state_digest.tunnel.is_tablet_connected();
@@ -331,19 +333,26 @@ async fn cmd_serve() -> Result<()> {
                 .await
                 {
                     Ok(rep) => {
-                        tracing::info!(
-                            %week_key,
-                            recipients = rep.recipient_count,
-                            screenshot = rep.screenshot_attached,
-                            "Weekly digest email sent"
-                        );
-                        state_digest.diag.push(
-                            "digest",
-                            format!(
-                                "weekly send ok ({week_key}): recipients={}, screenshot={}",
-                                rep.recipient_count, rep.screenshot_attached
-                            ),
-                        );
+                        if let Some(warn) = &rep.warning {
+                            tracing::warn!(%week_key, %warn, "Weekly digest sent with post-DATA warning");
+                            state_digest
+                                .diag
+                                .push("digest", format!("weekly send UNCERTAIN ({week_key}): {warn}"));
+                        } else {
+                            tracing::info!(
+                                %week_key,
+                                recipients = rep.recipient_count,
+                                screenshot = rep.screenshot_attached,
+                                "Weekly digest email sent"
+                            );
+                            state_digest.diag.push(
+                                "digest",
+                                format!(
+                                    "weekly send ok ({week_key}): recipients={}, screenshot={}",
+                                    rep.recipient_count, rep.screenshot_attached
+                                ),
+                            );
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, %week_key, "Weekly digest send failed");

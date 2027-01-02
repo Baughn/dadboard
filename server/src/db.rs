@@ -181,6 +181,12 @@ pub struct DigestState {
     pub last_sent_week: Option<String>,
     pub last_sent_at: Option<i64>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_attempt_week: Option<String>,
+    #[serde(default)]
+    pub last_attempt_at: Option<i64>,
+    #[serde(default)]
+    pub attempt_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,7 +334,10 @@ impl Database {
                 id INTEGER PRIMARY KEY CHECK(id = 1),
                 last_sent_week TEXT,
                 last_sent_at INTEGER,
-                last_error TEXT
+                last_error TEXT,
+                last_attempt_week TEXT,
+                last_attempt_at INTEGER,
+                attempt_count INTEGER NOT NULL DEFAULT 0
             );
 
             INSERT OR IGNORE INTO tablet_telemetry (id) VALUES (1);
@@ -360,6 +369,23 @@ impl Database {
         if !bday_cols.iter().any(|col| col == "is_self") {
             conn.execute(
                 "ALTER TABLE birthdays ADD COLUMN is_self INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        let digest_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(digest_state)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !digest_cols.iter().any(|col| col == "last_attempt_week") {
+            conn.execute("ALTER TABLE digest_state ADD COLUMN last_attempt_week TEXT", [])?;
+        }
+        if !digest_cols.iter().any(|col| col == "last_attempt_at") {
+            conn.execute("ALTER TABLE digest_state ADD COLUMN last_attempt_at INTEGER", [])?;
+        }
+        if !digest_cols.iter().any(|col| col == "attempt_count") {
+            conn.execute(
+                "ALTER TABLE digest_state ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -1282,28 +1308,60 @@ impl Database {
     pub fn get_digest_state(&self) -> Result<DigestState> {
         let conn = self.conn.lock().unwrap();
         let st = conn.query_row(
-            "SELECT last_sent_week, last_sent_at, last_error FROM digest_state WHERE id = 1",
+            "SELECT last_sent_week, last_sent_at, last_error,
+                    last_attempt_week, last_attempt_at, attempt_count
+             FROM digest_state WHERE id = 1",
             [],
             |r| {
                 Ok(DigestState {
                     last_sent_week: r.get(0)?,
                     last_sent_at: r.get(1)?,
                     last_error: r.get(2)?,
+                    last_attempt_week: r.get(3)?,
+                    last_attempt_at: r.get(4)?,
+                    attempt_count: r.get(5)?,
                 })
             },
         )?;
         Ok(st)
     }
 
-    pub fn record_digest_sent(&self, now: i64, week_key: Option<&str>) -> Result<()> {
+    /// Persists a scheduled send attempt BEFORE touching SMTP, incrementing the per-week attempt counter.
+    pub fn record_digest_attempt(&self, now: i64, week_key: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE digest_state SET
+                attempt_count = CASE
+                    WHEN last_attempt_week = ?1 THEN attempt_count + 1
+                    ELSE 1
+                END,
+                last_attempt_week = ?1,
+                last_attempt_at = ?2
+             WHERE id = 1",
+            params![week_key, now],
+        )?;
+        let count: i64 = conn.query_row(
+            "SELECT attempt_count FROM digest_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    pub fn record_digest_sent(
+        &self,
+        now: i64,
+        week_key: Option<&str>,
+        warning: Option<&str>,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE digest_state SET
                 last_sent_week = COALESCE(?1, last_sent_week),
                 last_sent_at = ?2,
-                last_error = NULL
+                last_error = ?3
              WHERE id = 1",
-            params![week_key, now],
+            params![week_key, now, warning],
         )?;
         Ok(())
     }
