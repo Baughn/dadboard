@@ -339,19 +339,20 @@ pub fn build_digest_email(
     let date_label = format_oslo_date(now_utc);
     let subject = format!("Dadboard — Ukentlig oversikt ({date_label})");
 
-    // Only attach a live screenshot when the tablet is online AND the capture is fresh.
-    let fresh_screenshot: Option<Vec<u8>> = if tablet_online {
-        screenshot.and_then(|(ts, bytes)| {
-            if !bytes.is_empty() && now_utc.saturating_sub(ts) <= FRESH_SCREENSHOT_MAX_AGE_SECS {
-                Some(bytes)
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
-    let screenshot_attached = fresh_screenshot.is_some();
+    // Include the latest stored screenshot whenever available, always labeled with its capture date/time.
+    let attached_screenshot: Option<(i64, Vec<u8>)> =
+        screenshot.filter(|(_, bytes)| !bytes.is_empty());
+    let screenshot_attached = attached_screenshot.is_some();
+    let screenshot_caption: Option<String> = attached_screenshot.as_ref().map(|(ts, _)| {
+        let captured = format_oslo_datetime(*ts);
+        if tablet_online && now_utc.saturating_sub(*ts) <= FRESH_SCREENSHOT_MAX_AGE_SECS {
+            format!("Skjermbilde fra tavlen (oppdatert {captured})")
+        } else {
+            format!(
+                "Siste skjermbilde fra tavlen — sist oppdatert {captured} (nyere endringer vises på skjermen når tavlen er på nett)"
+            )
+        }
+    });
 
     let status_text = if tablet_online {
         format!(
@@ -368,7 +369,7 @@ pub fn build_digest_email(
         )
     } else {
         format!(
-            "Tavlen er frakoblet akkurat nå (sist kontakt {}, batteri {}%). Skjermbilde legges bare ved når tavlen er på nett.",
+            "Tavlen er frakoblet akkurat nå (sist kontakt {}, batteri {}%).",
             telemetry
                 .last_heartbeat_at
                 .map(format_oslo_datetime)
@@ -401,7 +402,11 @@ pub fn build_digest_email(
     let mut text = String::new();
     text.push_str(&format!("Dadboard — Ukentlig oversikt ({date_label})\n"));
     text.push_str("==============================================\n\n");
-    text.push_str(&format!("STATUS:\n{status_text}\n\n"));
+    text.push_str(&format!("STATUS:\n{status_text}\n"));
+    if let Some(cap) = &screenshot_caption {
+        text.push_str(&format!("SKJERMBILDE: {cap}\n"));
+    }
+    text.push('\n');
 
     text.push_str(&format!("PÅGÅENDE & VIKTIG ({}):\n", board.situations.len()));
     if board.situations.is_empty() {
@@ -490,8 +495,14 @@ pub fn build_digest_email(
         if tablet_online { "#1D6B42" } else { "#8C4A18" },
         escape_html(&status_text)
     ));
-    if screenshot_attached {
-        html.push_str("<div style=\"margin:0 0 18px;\"><img src=\"cid:dadboard-screen@dadboard\" alt=\"Dadboard skjermbilde\" style=\"width:100%;border-radius:10px;border:1px solid #D8D1C4;display:block;\" /></div>");
+    if let Some(cap) = &screenshot_caption {
+        html.push_str(&format!(
+            "<div style=\"margin:0 0 18px;\">\
+             <div style=\"font-size:13px;font-weight:600;color:#4A463F;margin-bottom:6px;\">{}</div>\
+             <img src=\"cid:dadboard-screen@dadboard\" alt=\"Dadboard skjermbilde\" style=\"width:100%;border-radius:10px;border:1px solid #D8D1C4;display:block;\" />\
+             </div>",
+            escape_html(cap)
+        ));
     }
 
     // Situations HTML
@@ -630,8 +641,8 @@ pub fn build_digest_email(
 
     raw.push_str(&format!("--{alt_boundary}--\r\n"));
 
-    // Part 2 (optional): live PixelCopy JPEG inline attachment
-    if let Some(jpeg) = fresh_screenshot {
+    // Part 2 (optional): latest PixelCopy JPEG inline attachment (with timestamp caption)
+    if let Some((_, jpeg)) = attached_screenshot {
         raw.push_str(&format!("--{mixed_boundary}\r\n"));
         raw.push_str("Content-Type: image/jpeg; name=\"dadboard-skjermbilde.jpg\"\r\n");
         raw.push_str("Content-Transfer-Encoding: base64\r\n");
@@ -963,7 +974,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_digest_with_live_screenshot_only_when_online_and_fresh() {
+    fn builds_digest_with_timestamped_screenshot_online_and_offline() {
         let db = Database::open_in_memory().unwrap();
         let now = NaiveDate::from_ymd_opt(2027, 1, 3)
             .unwrap()
@@ -1028,7 +1039,7 @@ mod tests {
         let tel = db.get_telemetry().unwrap();
         let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
 
-        // Online + fresh screenshot -> attaches JPEG
+        // Online + fresh screenshot -> attaches JPEG with timestamp caption
         let online_mail = build_digest_email(
             "sender@example.com",
             &["familie@example.com".into()],
@@ -1044,7 +1055,13 @@ mod tests {
         assert!(raw_str.contains("Content-Type: image/jpeg; name=\"dadboard-skjermbilde.jpg\""));
         assert!(raw_str.contains("Content-ID: <dadboard-screen@dadboard>"));
 
-        // Offline -> never attaches stale JPEG
+        // Offline with stored screenshot -> attaches latest JPEG with clear "sist oppdatert" date caption
+        let old_ts = NaiveDate::from_ymd_opt(2026, 12, 30)
+            .unwrap()
+            .and_hms_opt(11, 48, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
         let offline_mail = build_digest_email(
             "sender@example.com",
             &["familie@example.com".into()],
@@ -1053,11 +1070,39 @@ mod tests {
             &bdays,
             &tel,
             false,
-            Some((now - 10, fake_jpeg)),
+            Some((old_ts, fake_jpeg)),
         );
-        assert!(!offline_mail.screenshot_attached);
+        assert!(offline_mail.screenshot_attached);
         let offline_str = String::from_utf8(offline_mail.raw_rfc5322).unwrap();
-        assert!(!offline_str.contains("image/jpeg"));
+        assert!(offline_str.contains("image/jpeg"));
+        // Decode first base64 plain-text part and verify exact capture date appears
+        let expected_date_phrase = "sist oppdatert 30. des 2026 kl. 12:48";
+        let decoded_chunks: String = offline_str
+            .split("\r\n\r\n")
+            .filter_map(|part| {
+                let compact: String = part.lines().take_while(|l| !l.starts_with("--")).collect();
+                B64.decode(compact.as_bytes())
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+            })
+            .collect();
+        assert!(
+            decoded_chunks.contains(expected_date_phrase),
+            "expected caption containing {expected_date_phrase:?}"
+        );
+
+        // No stored screenshot -> omits image part cleanly
+        let no_shot = build_digest_email(
+            "sender@example.com",
+            &["familie@example.com".into()],
+            now,
+            &snap,
+            &bdays,
+            &tel,
+            false,
+            None,
+        );
+        assert!(!no_shot.screenshot_attached);
     }
 
     #[tokio::test]
