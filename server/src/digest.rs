@@ -12,13 +12,14 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::db::{
-    Birthday, BoardSnapshot, Database, DigestState, TabletTelemetry, oslo_datetime,
+    Birthday, BoardMessage, BoardSnapshot, Database, DigestState, TabletTelemetry, oslo_datetime,
     oslo_offset_secs, upcoming_birthday_occurrence,
 };
 
 const SMTP_IO_TIMEOUT: Duration = Duration::from_secs(20);
 const SMTP_DATA_TERM_TIMEOUT: Duration = Duration::from_secs(300); // RFC 5321 §4.5.3.2.6: up to 5 min
 const FRESH_SCREENSHOT_MAX_AGE_SECS: i64 = 600;
+const DIGEST_RECENT_WINDOW_SECS: i64 = 7 * 86_400;
 pub const MAX_WEEKLY_ATTEMPTS: i64 = 3;
 pub const RETRY_BACKOFF_SECS: i64 = 1800; // 30 minutes between retries
 
@@ -355,6 +356,7 @@ pub fn build_digest_email(
     recipients: &[String],
     now_utc: i64,
     board: &BoardSnapshot,
+    digest_messages: &[BoardMessage],
     all_birthdays: &[Birthday],
     telemetry: &TabletTelemetry,
     tablet_online: bool,
@@ -470,14 +472,28 @@ pub fn build_digest_email(
     }
     text.push('\n');
 
-    text.push_str(&format!("MELDINGER PÅ TAVLEN ({}):\n", board.messages.len()));
-    if board.messages.is_empty() {
-        text.push_str("- Ingen meldinger på tavlen.\n");
+    let unseen_msg_count = digest_messages.iter().filter(|m| m.acked_at.is_none()).count();
+    let msg_heading_suffix = if digest_messages.is_empty() {
+        "0".to_string()
+    } else if unseen_msg_count > 0 {
+        format!("{} — {} ikke sett", digest_messages.len(), unseen_msg_count)
     } else {
-        for (idx, m) in board.messages.iter().take(6).enumerate() {
-            let slot = if idx < 2 { "Forside" } else { "Åpne" };
+        format!("{} — alle sett", digest_messages.len())
+    };
+    text.push_str(&format!("MELDINGER PÅ TAVLEN ({msg_heading_suffix}):\n"));
+    if digest_messages.is_empty() {
+        text.push_str("- Ingen nye eller uleste meldinger den siste uken.\n");
+    } else {
+        for m in digest_messages {
+            let on_home = board.messages.iter().take(2).any(|bm| bm.id == m.id);
+            let slot = if on_home { "Forside" } else { "Åpne" };
+            let status = match m.acked_at {
+                Some(ts) => format!("✓ sett {}", format_oslo_date(ts)),
+                None => "IKKE SETT ENNÅ".to_string(),
+            };
+            let when = format_oslo_date(m.approved_at.unwrap_or(m.received_at));
             text.push_str(&format!(
-                "- [{slot}] {}: {}\n",
+                "- [{slot}, {status}, {when}] {}: {}\n",
                 m.sender, m.summary
             ));
         }
@@ -590,21 +606,38 @@ pub fn build_digest_email(
         }
     }
 
-    // Messages HTML
+    // Messages HTML (all approved messages from last 7 days + all unacknowledged regardless of age)
     html.push_str(&format!(
         "<h2 style=\"margin:16px 0 8px;font-size:17px;border-bottom:2px solid #8C4A18;padding-bottom:4px;\">Meldinger på tavlen ({})</h2>",
-        board.messages.len()
+        escape_html(&msg_heading_suffix)
     ));
-    if board.messages.is_empty() {
-        html.push_str("<p style=\"color:#5B5852;font-size:14px;\">Ingen meldinger på tavlen.</p>");
+    if digest_messages.is_empty() {
+        html.push_str("<p style=\"color:#5B5852;font-size:14px;\">Ingen nye eller uleste meldinger den siste uken.</p>");
     } else {
-        for (idx, m) in board.messages.iter().take(6).enumerate() {
-            let slot = if idx < 2 { "Forside" } else { "Åpne" };
+        for m in digest_messages {
+            let on_home = board.messages.iter().take(2).any(|bm| bm.id == m.id);
+            let slot = if on_home { "Forside" } else { "Åpne" };
+            let when = format_oslo_date(m.approved_at.unwrap_or(m.received_at));
+            let (badge_html, card_border) = match m.acked_at {
+                Some(ts) => (
+                    format!(
+                        "<span style=\"display:inline-block;padding:2px 8px;border-radius:999px;background:#E3F3EA;color:#1D6B42;font-size:12px;font-weight:600;\">✓ Sett {}</span>",
+                        escape_html(&format_oslo_date(ts))
+                    ),
+                    "1px solid #D8D1C4",
+                ),
+                None => (
+                    "<span style=\"display:inline-block;padding:2px 8px;border-radius:999px;background:#FBF0E4;color:#8C4A18;font-size:12px;font-weight:700;\">Ikke sett ennå</span>"
+                        .to_string(),
+                    "1.5px solid #E3BE94",
+                ),
+            };
             html.push_str(&format!(
-                "<div style=\"background:#FAF8F4;border:1px solid #D8D1C4;border-radius:10px;padding:9px 12px;margin-bottom:8px;\">\
-                 <div style=\"font-weight:700;font-size:14px;\">{} <span style=\"font-weight:500;color:#6E6A63;\">({slot})</span></div>\
-                 <div style=\"font-size:14px;color:#4A463F;margin-top:2px;\">{}</div></div>",
+                "<div style=\"background:#FAF8F4;border:{card_border};border-radius:10px;padding:9px 12px;margin-bottom:8px;\">\
+                 <div style=\"font-weight:700;font-size:14px;\">{} <span style=\"font-weight:500;color:#6E6A63;\">({slot} · {})</span> {badge_html}</div>\
+                 <div style=\"font-size:14px;color:#4A463F;margin-top:3px;\">{}</div></div>",
                 escape_html(&m.sender),
+                escape_html(&when),
                 escape_html(&m.summary)
             ));
         }
@@ -693,6 +726,7 @@ pub async fn send_weekly_digest_now(
     week_key_to_mark: Option<&str>,
 ) -> Result<DigestSendReport> {
     let board = db.board_snapshot(now_utc, family_contacts.to_vec())?;
+    let digest_messages = db.list_digest_messages(now_utc - DIGEST_RECENT_WINDOW_SECS)?;
     let all_birthdays = db.list_all_birthdays()?;
     let telemetry = db.get_telemetry()?;
     let screenshot = db.get_screenshot()?;
@@ -708,6 +742,7 @@ pub async fn send_weekly_digest_now(
         &cfg.recipients,
         now_utc,
         &board,
+        &digest_messages,
         &all_birthdays,
         &telemetry,
         tablet_online,
@@ -1107,22 +1142,80 @@ mod tests {
             now,
         )
         .unwrap();
+        // 1) Recent (<7d) acked message -> INCLUDED
+        let recent_acked = db
+            .create_message_at(
+                &NewMessage {
+                    kind: "family_note".into(),
+                    sender: "Ola".into(),
+                    subject: "Hei".into(),
+                    summary: "Ringer i kveld".into(),
+                    body: "Ringer i kveld".into(),
+                    received_at: now - 2 * 86_400,
+                    approved: true,
+                    external_id: None,
+                },
+                now - 2 * 86_400,
+            )
+            .unwrap();
+        db.ack_item("message", recent_acked.id, now - 86_400).unwrap();
+
+        // 2) Old (>30d) un-acked approved message -> INCLUDED (so family sees Dad missed it)
         db.create_message_at(
             &NewMessage {
-                kind: "family_note".into(),
-                sender: "Ola".into(),
-                subject: "Hei".into(),
-                summary: "Ringer i kveld".into(),
-                body: "Ringer i kveld".into(),
-                received_at: now,
+                kind: "email".into(),
+                sender: "Gammel Ulest".into(),
+                subject: "Viktig".into(),
+                summary: "Ulest gammel melding".into(),
+                body: "Ulest gammel melding".into(),
+                received_at: now - 40 * 86_400,
                 approved: true,
                 external_id: None,
             },
-            now,
+            now - 40 * 86_400,
+        )
+        .unwrap();
+
+        // 3) Old (>30d) acked message -> EXCLUDED
+        let old_acked = db
+            .create_message_at(
+                &NewMessage {
+                    kind: "family_note".into(),
+                    sender: "Gammel Sett".into(),
+                    subject: "Gammel".into(),
+                    summary: "Skal ikke vises".into(),
+                    body: "Skal ikke vises".into(),
+                    received_at: now - 40 * 86_400,
+                    approved: true,
+                    external_id: None,
+                },
+                now - 40 * 86_400,
+            )
+            .unwrap();
+        db.ack_item("message", old_acked.id, now - 39 * 86_400).unwrap();
+
+        // 4) Unapproved recent message -> EXCLUDED
+        db.create_message_at(
+            &NewMessage {
+                kind: "email".into(),
+                sender: "Spam".into(),
+                subject: "Tilbud".into(),
+                summary: "Skal aldri vises".into(),
+                body: "Skal aldri vises".into(),
+                received_at: now - 3600,
+                approved: false,
+                external_id: None,
+            },
+            now - 3600,
         )
         .unwrap();
 
         let snap = db.board_snapshot(now, vec![]).unwrap();
+        let digest_msgs = db.list_digest_messages(now - DIGEST_RECENT_WINDOW_SECS).unwrap();
+        assert_eq!(digest_msgs.len(), 2);
+        assert_eq!(digest_msgs[0].sender, "Ola");
+        assert_eq!(digest_msgs[1].sender, "Gammel Ulest");
+
         let bdays = db.list_all_birthdays().unwrap();
         let tel = db.get_telemetry().unwrap();
         let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
@@ -1133,6 +1226,7 @@ mod tests {
             &["familie@example.com".into()],
             now,
             &snap,
+            &digest_msgs,
             &bdays,
             &tel,
             true,
@@ -1155,6 +1249,7 @@ mod tests {
             &["familie@example.com".into()],
             now,
             &snap,
+            &digest_msgs,
             &bdays,
             &tel,
             false,
@@ -1163,7 +1258,7 @@ mod tests {
         assert!(offline_mail.screenshot_attached);
         let offline_str = String::from_utf8(offline_mail.raw_rfc5322).unwrap();
         assert!(offline_str.contains("image/jpeg"));
-        // Decode first base64 plain-text part and verify exact capture date appears
+        // Decode base64 parts and verify exact capture date + message filtering + unseen badge
         let expected_date_phrase = "sist oppdatert 30. des 2026 kl. 12:48";
         let decoded_chunks: String = offline_str
             .split("\r\n\r\n")
@@ -1178,6 +1273,11 @@ mod tests {
             decoded_chunks.contains(expected_date_phrase),
             "expected caption containing {expected_date_phrase:?}"
         );
+        assert!(decoded_chunks.contains("Ulest gammel melding"));
+        assert!(decoded_chunks.contains("Ringer i kveld"));
+        assert!(decoded_chunks.contains("Ikke sett ennå"));
+        assert!(!decoded_chunks.contains("Skal ikke vises"));
+        assert!(!decoded_chunks.contains("Skal aldri vises"));
 
         // No stored screenshot -> omits image part cleanly
         let no_shot = build_digest_email(
@@ -1185,6 +1285,7 @@ mod tests {
             &["familie@example.com".into()],
             now,
             &snap,
+            &digest_msgs,
             &bdays,
             &tel,
             false,

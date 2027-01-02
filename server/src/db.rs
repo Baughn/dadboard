@@ -945,6 +945,37 @@ impl Database {
         Ok(rows)
     }
 
+    /// Returns all approved messages from `since_ts` onward PLUS any un-acknowledged
+    /// approved messages regardless of age, ordered identically to the wall board.
+    pub fn list_digest_messages(&self, since_ts: i64) -> Result<Vec<BoardMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, sender, subject, summary, body, received_at, approved, approved_at, acked_at, external_id
+             FROM messages
+             WHERE approved = 1
+               AND (acked_at IS NULL OR COALESCE(approved_at, received_at) >= ?1)
+             ORDER BY COALESCE(approved_at, received_at) DESC, received_at DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![since_ts], |r| {
+                Ok(BoardMessage {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    sender: r.get(2)?,
+                    subject: r.get(3)?,
+                    summary: r.get(4)?,
+                    body: r.get(5)?,
+                    received_at: r.get(6)?,
+                    approved: r.get::<_, i64>(7)? != 0,
+                    approved_at: r.get(8)?,
+                    acked_at: r.get(9)?,
+                    external_id: r.get(10)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn create_chat_message(&self, sender: &str, body: &str, now: i64) -> Result<ChatMessage> {
         if sender != "dad" && sender != "assistant" {
             bail!("invalid chat sender: {sender}");
