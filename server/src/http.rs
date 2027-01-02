@@ -17,8 +17,8 @@ use tokio::sync::{Mutex, broadcast};
 
 use crate::alerts::{AlertEngine, AlertSink};
 use crate::db::{
-    AllowedSender, ChatMessage, Database, FamilyContact, NewEvent, NewMessage, NewSituation,
-    ScheduleEvent,
+    AllowedSender, Birthday, ChatMessage, Database, FamilyContact, NewBirthday, NewEvent,
+    NewMessage, NewSituation, ScheduleEvent,
 };
 use crate::diag::{DiagEntry, DiagLog};
 use crate::imap::{
@@ -137,6 +137,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/family/situations/{id}", delete(family_delete_situation))
         .route("/api/family/events", post(family_create_event))
         .route("/api/family/events/{id}", delete(family_delete_event))
+        .route("/api/family/birthdays", get(family_list_birthdays).post(family_create_birthday))
+        .route("/api/family/birthdays/{id}", delete(family_delete_birthday))
         .route("/api/family/messages", post(family_create_message))
         .route("/api/family/messages/{id}", delete(family_delete_message))
         .route("/api/family/messages/{id}/approve", post(family_approve_message))
@@ -756,6 +758,7 @@ struct FamilyOverview {
     board: crate::db::BoardSnapshot,
     all_situations: Vec<crate::db::Situation>,
     all_events: Vec<ScheduleEvent>,
+    all_birthdays: Vec<Birthday>,
     all_messages: Vec<crate::db::BoardMessage>,
     allowed_senders: Vec<AllowedSender>,
     imap_configured: bool,
@@ -778,6 +781,10 @@ async fn family_overview(State(state): State<Arc<AppState>>) -> Result<Json<Fami
         .db
         .list_all_events()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let all_birthdays = state
+        .db
+        .list_all_birthdays()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let all_messages = state
         .db
         .list_all_messages()
@@ -796,6 +803,7 @@ async fn family_overview(State(state): State<Arc<AppState>>) -> Result<Json<Fami
         board,
         all_situations,
         all_events,
+        all_birthdays,
         all_messages,
         allowed_senders,
         imap_configured: state.imap.is_some(),
@@ -893,6 +901,67 @@ async fn family_delete_event(
     let deleted = state
         .db
         .delete_event(id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if deleted {
+        state.notify_tablet(ServerToTabletMsg::SyncNow);
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateBirthdayReq {
+    name: String,
+    month: u32,
+    day: u32,
+    #[serde(default)]
+    birth_year: Option<i32>,
+    #[serde(default)]
+    notes: String,
+}
+
+async fn family_list_birthdays(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<Birthday>>, StatusCode> {
+    let list = state
+        .db
+        .list_all_birthdays()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(list))
+}
+
+async fn family_create_birthday(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateBirthdayReq>,
+) -> Result<Json<Birthday>, (StatusCode, String)> {
+    let now = Utc::now().timestamp();
+    let bday = state
+        .db
+        .create_birthday(
+            &NewBirthday {
+                name: req.name,
+                month: req.month,
+                day: req.day,
+                birth_year: req.birth_year,
+                notes: req.notes,
+                created_by: family_user(&headers),
+            },
+            now,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.notify_tablet(ServerToTabletMsg::SyncNow);
+    Ok(Json(bday))
+}
+
+async fn family_delete_birthday(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+) -> Result<StatusCode, StatusCode> {
+    let deleted = state
+        .db
+        .delete_birthday(id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if deleted {
         state.notify_tablet(ServerToTabletMsg::SyncNow);
@@ -1819,5 +1888,114 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn family_birthday_crud_and_overview_integration() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let tv = Arc::new(TvController::new(Arc::new(DisabledAdbTransport)));
+        let (ws_tx, _) = broadcast::channel(16);
+        let tunnel = TunnelHub::new(ws_tx.clone());
+        let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let state = Arc::new(AppState {
+            db,
+            tv,
+            tunnel,
+            diag: Arc::new(DiagLog::new()),
+            imap: None,
+            trigger_dir: None,
+            apk_dir: PathBuf::from("/nonexistent-dadboard-apk-test-dir"),
+            alerts: Arc::new(Mutex::new(AlertEngine::new())),
+            alert_sink: sink,
+            tablet_token: "super-secret-tablet-token".into(),
+            sms_token: None,
+            family_contacts: vec![],
+            ws_tx,
+        });
+        let app = build_router(state);
+
+        // Create a valid birthday
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/family/birthdays")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("Remote-User", "Familie")
+                    .body(Body::from(
+                        r#"{"name":"Ola Nordmann","month":3,"day":15,"birth_year":1980,"notes":"Venn"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        let created: Birthday = serde_json::from_slice(
+            &axum::body::to_bytes(create_resp.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created.name, "Ola Nordmann");
+        assert_eq!(created.month, 3);
+        assert_eq!(created.day, 15);
+        assert_eq!(created.birth_year, Some(1980));
+
+        // Invalid date returns 400
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/family/birthdays")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Feil","month":2,"day":30}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // List endpoint + overview both return it
+        let list_resp = app
+            .clone()
+            .oneshot(Request::get("/api/family/birthdays").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list: Vec<Birthday> = serde_json::from_slice(
+            &axum::body::to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list.len(), 1);
+
+        let ov_resp = app
+            .clone()
+            .oneshot(Request::get("/api/family/overview").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ov_resp.status(), StatusCode::OK);
+        let ov: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ov_resp.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ov["all_birthdays"].as_array().unwrap().len(), 1);
+
+        // Delete works and second delete returns 404
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/family/birthdays/{}", created.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+        let del_again = app
+            .oneshot(
+                Request::delete(format!("/api/family/birthdays/{}", created.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
     }
 }

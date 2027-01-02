@@ -38,6 +38,7 @@
     },
     online: true,
     lastSyncMs: Date.now(),
+    lastRenderedDayKey: "",
     focusZone: null, // null = Overview; 'situations' | 'schedule' | 'messages' | 'tv' | 'chat'
     focusPage: 0,
     tvStatus: { state: "live_tv" },
@@ -164,6 +165,15 @@
     if (state.focusZone === "chat") {
       refreshChatStatusDom();
     }
+    var nowDayKey = now.getFullYear() + "-" + (now.getMonth() + 1) + "-" + now.getDate();
+    if (state.lastRenderedDayKey && state.lastRenderedDayKey !== nowDayKey) {
+      state.lastRenderedDayKey = nowDayKey;
+      if (state.focusZone !== "sudoku" && state.focusZone !== "chat") {
+        renderAll();
+      }
+    } else if (!state.lastRenderedDayKey) {
+      state.lastRenderedDayKey = nowDayKey;
+    }
     if (state.focusZone === "sudoku" && Sudoku) {
       var nowMs = now.getTime();
       var currentDayKey = Sudoku.getLocalDayKey(nowMs, Core.isClockTrusted(nowMs));
@@ -231,19 +241,27 @@
       return '<div class="empty-calm">Ingen avtaler registrert de neste dagene.</div>';
     }
     var nowMs = Date.now();
+    var clockOk = Core.isClockTrusted(nowMs);
     var start = (page || 0) * limit;
     var slice = list.slice(start, start + limit);
     return slice.map(function (ev) {
       if (typeof ev.title !== "string" || typeof ev.starts_at !== "number") {
         throw new Error("invalid event item");
       }
+      var isBirthday = ev.kind === "birthday";
+      var isAllDay = Boolean(ev.all_day || isBirthday);
+      var isBirthdayToday = isBirthday && clockOk && Core.eventDayDiff(ev.starts_at, nowMs) === 0;
+      var rowClass = "list-row" +
+        (isBirthday ? " list-row-birthday" : "") +
+        (isBirthdayToday ? " list-row-birthday-today" : "");
       return (
-        '<div class="list-row">' +
+        '<div class="' + rowClass + '">' +
           '<div>' +
             '<div class="row-main">' + Core.escapeHtml(ev.title) + '</div>' +
-            '<div class="row-sub">' + Core.escapeHtml(Core.formatEventWhen(ev.starts_at, nowMs)) +
+            '<div class="row-sub">' + Core.escapeHtml(Core.formatEventWhen(ev.starts_at, nowMs, isAllDay)) +
               (ev.notes ? " · " + Core.escapeHtml(ev.notes) : "") + '</div>' +
           '</div>' +
+          (isBirthdayToday ? '<span class="badge-birthday-today">🎉 I dag!</span>' : '') +
         '</div>'
       );
     }).join("");

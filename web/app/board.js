@@ -28,28 +28,46 @@
     return pad2(nowDate.getHours()) + ":" + pad2(nowDate.getMinutes());
   }
 
-  function formatLiteralDate(epochSec) {
+  function formatLiteralDate(epochSec, allDay) {
     var d = new Date(epochSec * 1000);
-    return d.getDate() + ". " + MONTHS_LONG_NO[d.getMonth()] + " kl. " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+    var datePart = d.getDate() + ". " + MONTHS_LONG_NO[d.getMonth()];
+    if (allDay) return datePart;
+    return datePart + " kl. " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
   }
 
-  function formatEventWhen(startsAtSec, nowMs) {
+  function eventDayDiff(startsAtSec, nowMs) {
     var evDate = new Date(startsAtSec * 1000);
-    if (!isClockTrusted(nowMs)) {
-      return formatLiteralDate(startsAtSec);
-    }
     var now = new Date(nowMs);
     var startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     var startOfEvDay = new Date(evDate.getFullYear(), evDate.getMonth(), evDate.getDate()).getTime();
-    var diffDays = Math.round((startOfEvDay - startOfToday) / 86400000);
-    var hm = pad2(evDate.getHours()) + ":" + pad2(evDate.getMinutes());
+    return Math.round((startOfEvDay - startOfToday) / 86400000);
+  }
 
+  function formatEventWhen(startsAtSec, nowMs, allDay) {
+    var evDate = new Date(startsAtSec * 1000);
+    if (!isClockTrusted(nowMs)) {
+      return formatLiteralDate(startsAtSec, Boolean(allDay));
+    }
+    var diffDays = eventDayDiff(startsAtSec, nowMs);
+    var shortDate = evDate.getDate() + ". " + MONTHS_SHORT_NO[evDate.getMonth()];
+
+    if (allDay) {
+      if (diffDays === 0) return "I dag · " + shortDate;
+      if (diffDays === 1) return "I morgen · " + shortDate;
+      if (diffDays === -1) return "I går · " + shortDate;
+      if (diffDays > 1 && diffDays <= 14) {
+        return "Om " + diffDays + " dager (" + shortDate + ")";
+      }
+      return formatLiteralDate(startsAtSec, true);
+    }
+
+    var hm = pad2(evDate.getHours()) + ":" + pad2(evDate.getMinutes());
     if (diffDays === 0) return "I dag kl. " + hm;
     if (diffDays === 1) return "I morgen kl. " + hm;
     if (diffDays > 1 && diffDays <= 14) {
-      return "Om " + diffDays + " dager (" + evDate.getDate() + ". " + MONTHS_SHORT_NO[evDate.getMonth()] + ")";
+      return "Om " + diffDays + " dager (" + shortDate + ")";
     }
-    return formatLiteralDate(startsAtSec);
+    return formatLiteralDate(startsAtSec, false);
   }
 
   function isNightDimTime(nowDate, startHour, endHour, endMinute) {
@@ -123,6 +141,7 @@
     formatAmbientDate: formatAmbientDate,
     formatClock: formatClock,
     formatLiteralDate: formatLiteralDate,
+    eventDayDiff: eventDayDiff,
     formatEventWhen: formatEventWhen,
     formatChatTime: formatChatTime,
     chatWaitingCopy: chatWaitingCopy,

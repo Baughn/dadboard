@@ -54,6 +54,10 @@ python3 "$CTL" add-event \
   --notes "Sted og detaljer" \
   --by Familie
 
+# Recurring birthdays (shown in I dag & Uken 14 days upfront through the birthday)
+python3 "$CTL" birthdays
+python3 "$CTL" add-birthday --name "Ola Nordmann" --month 3 --day 15 [--year 1980] [--notes "Venn"] --by Familie
+
 python3 "$CTL" add-message \
   --sender "Familie" \
   --subject "Overskrift" \
@@ -64,7 +68,7 @@ python3 "$CTL" add-message \
 # Approve / update summary / delete (ask family before deleting published items!)
 python3 "$CTL" approve <msg_id>
 python3 "$CTL" summary <msg_id> "Oppdatert sammendrag"
-python3 "$CTL" delete situation|event|message <id>
+python3 "$CTL" delete situation|event|birthday|message <id>
 
 # Sync tablet and capture live PixelCopy JPEG
 python3 "$CTL" screenshot --sync /path/to/dadboard.jpg

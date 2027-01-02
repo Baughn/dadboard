@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use chrono::{Datelike, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,6 +32,10 @@ pub struct NewSituation {
     pub priority: i64,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleEvent {
     pub id: i64,
@@ -41,6 +45,10 @@ pub struct ScheduleEvent {
     pub notes: String,
     pub created_by: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub all_day: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -48,6 +56,30 @@ pub struct NewEvent {
     pub title: String,
     pub starts_at: i64,
     pub ends_at: Option<i64>,
+    pub notes: String,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Birthday {
+    pub id: i64,
+    pub name: String,
+    pub month: u32,
+    pub day: u32,
+    pub birth_year: Option<i32>,
+    pub notes: String,
+    pub created_by: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewBirthday {
+    pub name: String,
+    pub month: u32,
+    pub day: u32,
+    #[serde(default)]
+    pub birth_year: Option<i32>,
+    #[serde(default)]
     pub notes: String,
     pub created_by: String,
 }
@@ -193,6 +225,17 @@ impl Database {
                 starts_at INTEGER NOT NULL,
                 ends_at INTEGER,
                 notes TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS birthdays (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                month INTEGER NOT NULL CHECK(month BETWEEN 1 AND 12),
+                day INTEGER NOT NULL CHECK(day BETWEEN 1 AND 31),
+                birth_year INTEGER,
+                notes TEXT NOT NULL DEFAULT '',
                 created_by TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
@@ -469,6 +512,8 @@ impl Database {
             notes: input.notes.trim().to_string(),
             created_by: input.created_by.trim().to_string(),
             created_at: now,
+            kind: None,
+            all_day: false,
         })
     }
 
@@ -494,6 +539,80 @@ impl Database {
                     notes: r.get(4)?,
                     created_by: r.get(5)?,
                     created_at: r.get(6)?,
+                    kind: None,
+                    all_day: false,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_birthday(&self, input: &NewBirthday, now: i64) -> Result<Birthday> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            bail!("birthday name is required");
+        }
+        // Validate calendar month/day against a leap year so Feb 29 is allowed while Feb 30 / Apr 31 are rejected.
+        if NaiveDate::from_ymd_opt(2024, input.month, input.day).is_none() {
+            bail!("invalid birthday date: {:02}-{:02}", input.month, input.day);
+        }
+        if let Some(y) = input.birth_year {
+            if !(1900..=2100).contains(&y) {
+                bail!("birth_year must be between 1900 and 2100");
+            }
+        }
+        let notes = input.notes.trim();
+        let created_by = input.created_by.trim();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO birthdays (name, month, day, birth_year, notes, created_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                name,
+                input.month,
+                input.day,
+                input.birth_year,
+                notes,
+                created_by,
+                now
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(Birthday {
+            id,
+            name: name.to_string(),
+            month: input.month,
+            day: input.day,
+            birth_year: input.birth_year,
+            notes: notes.to_string(),
+            created_by: created_by.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn delete_birthday(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute("DELETE FROM birthdays WHERE id = ?1", params![id])?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_all_birthdays(&self) -> Result<Vec<Birthday>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, month, day, birth_year, notes, created_by, created_at
+             FROM birthdays ORDER BY month ASC, day ASC, name ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Birthday {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    month: r.get(2)?,
+                    day: r.get(3)?,
+                    birth_year: r.get(4)?,
+                    notes: r.get(5)?,
+                    created_by: r.get(6)?,
+                    created_at: r.get(7)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -901,7 +1020,7 @@ impl Database {
             "SELECT id, title, starts_at, ends_at, notes, created_by, created_at
              FROM events WHERE starts_at BETWEEN ?1 AND ?2 ORDER BY starts_at ASC, id ASC",
         )?;
-        let events = ev_stmt
+        let mut events = ev_stmt
             .query_map(params![ev_min, ev_max], |r| {
                 Ok(ScheduleEvent {
                     id: r.get(0)?,
@@ -911,9 +1030,70 @@ impl Database {
                     notes: r.get(4)?,
                     created_by: r.get(5)?,
                     created_at: r.get(6)?,
+                    kind: None,
+                    all_day: false,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        // Project recurring birthdays within 0..=14 Europe/Oslo calendar days
+        // (visible from 14 days ahead through 23:59 on the birthday; hidden starting 00:00 the day after).
+        if let Some(today_oslo) = oslo_date(now) {
+            let mut bday_stmt = conn.prepare(
+                "SELECT id, name, month, day, birth_year, notes, created_by, created_at
+                 FROM birthdays ORDER BY month ASC, day ASC, name ASC, id ASC",
+            )?;
+            let bdays = bday_stmt
+                .query_map([], |r| {
+                    Ok(Birthday {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        month: r.get(2)?,
+                        day: r.get(3)?,
+                        birth_year: r.get(4)?,
+                        notes: r.get(5)?,
+                        created_by: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+
+            for b in bdays {
+                if let Some((occ_date, occ_year)) = upcoming_birthday_occurrence(b.month, b.day, today_oslo) {
+                    let title = match b.birth_year {
+                        Some(by) if occ_year > by => {
+                            format!("🎂 {} fyller {} år", b.name, occ_year - by)
+                        }
+                        _ => format!("🎂 {} har bursdag", b.name),
+                    };
+                    let starts_at = occ_date
+                        .and_hms_opt(12, 0, 0)
+                        .expect("12:00:00 UTC")
+                        .and_utc()
+                        .timestamp();
+                    events.push(ScheduleEvent {
+                        id: -b.id,
+                        title,
+                        starts_at,
+                        ends_at: None,
+                        notes: b.notes,
+                        created_by: b.created_by,
+                        created_at: b.created_at,
+                        kind: Some("birthday".to_string()),
+                        all_day: true,
+                    });
+                }
+            }
+        }
+
+        events.sort_by(|a, b| {
+            let da = oslo_date(a.starts_at);
+            let db = oslo_date(b.starts_at);
+            let a_not_bday = a.kind.as_deref() != Some("birthday");
+            let b_not_bday = b.kind.as_deref() != Some("birthday");
+            (da, a_not_bday, a.starts_at, &a.title, a.id)
+                .cmp(&(db, b_not_bday, b.starts_at, &b.title, b.id))
+        });
 
         let mut msg_stmt = conn.prepare(
             "SELECT id, kind, sender, subject, summary, body, received_at, approved, approved_at, acked_at, external_id
@@ -1186,6 +1366,62 @@ pub fn sender_matches_pattern(sender_email: &str, pattern: &str) -> bool {
     } else {
         email == pat
     }
+}
+
+fn last_sunday_utc(year: i32, month: u32) -> i64 {
+    let last_day = NaiveDate::from_ymd_opt(year, month, 31).expect("March/October has 31 days");
+    let offset = last_day.weekday().num_days_from_sunday() as i64;
+    let sunday = last_day - chrono::Duration::days(offset);
+    sunday
+        .and_hms_opt(1, 0, 0)
+        .expect("01:00:00 UTC")
+        .and_utc()
+        .timestamp()
+}
+
+/// Exact Europe/Oslo UTC offset (+3600 CET, +7200 CEST) using EU/Norway DST rules
+/// (last Sunday of March 01:00 UTC -> last Sunday of October 01:00 UTC).
+pub fn oslo_offset_secs(utc_ts: i64) -> i64 {
+    let Some(dt) = chrono::DateTime::<Utc>::from_timestamp(utc_ts, 0) else {
+        return 3600;
+    };
+    let year = dt.year();
+    let dst_start = last_sunday_utc(year, 3);
+    let dst_end = last_sunday_utc(year, 10);
+    if utc_ts >= dst_start && utc_ts < dst_end {
+        7200
+    } else {
+        3600
+    }
+}
+
+pub fn oslo_date(utc_ts: i64) -> Option<NaiveDate> {
+    let offset = oslo_offset_secs(utc_ts);
+    chrono::DateTime::<Utc>::from_timestamp(utc_ts + offset, 0).map(|dt| dt.date_naive())
+}
+
+/// Returns `(occurrence_date, occurrence_year)` if the birthday falls within `0..=14`
+/// calendar days of `today_oslo` (14 days upfront through the end of the birthday;
+/// hidden starting 00:00 the day after). Handles Dec->Jan rollover and Feb 29 in non-leap years.
+pub fn upcoming_birthday_occurrence(
+    month: u32,
+    day: u32,
+    today_oslo: NaiveDate,
+) -> Option<(NaiveDate, i32)> {
+    for year in [today_oslo.year(), today_oslo.year() + 1] {
+        let occ = if month == 2 && day == 29 {
+            NaiveDate::from_ymd_opt(year, 2, 29).or_else(|| NaiveDate::from_ymd_opt(year, 2, 28))
+        } else {
+            NaiveDate::from_ymd_opt(year, month, day)
+        };
+        if let Some(occ_date) = occ {
+            let diff = (occ_date - today_oslo).num_days();
+            if (0..=14).contains(&diff) {
+                return Some((occ_date, year));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1600,5 +1836,207 @@ mod tests {
             .unwrap()
             .expect("later sms outside dedup window should insert");
         assert!(later.id > sms.id);
+    }
+
+    #[test]
+    fn birthdays_appear_14_days_ahead_through_birthday_and_clear_day_after() {
+        let db = Database::open_in_memory().unwrap();
+        let oslo_ts = |y: i32, m: u32, d: u32, h: u32, min: u32, offset_h: i64| -> i64 {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(h, min, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                - offset_h * 3600
+        };
+
+        // Validation rejects empty names, bogus dates, and out-of-range birth years
+        assert!(
+            db.create_birthday(
+                &NewBirthday {
+                    name: "   ".into(),
+                    month: 3,
+                    day: 1,
+                    birth_year: None,
+                    notes: "".into(),
+                    created_by: "tester".into(),
+                },
+                1_798_000_000
+            )
+            .is_err()
+        );
+        assert!(
+            db.create_birthday(
+                &NewBirthday {
+                    name: "Ugyldig".into(),
+                    month: 2,
+                    day: 30,
+                    birth_year: None,
+                    notes: "".into(),
+                    created_by: "tester".into(),
+                },
+                1_798_000_000
+            )
+            .is_err()
+        );
+        assert!(
+            db.create_birthday(
+                &NewBirthday {
+                    name: "Ugyldig".into(),
+                    month: 4,
+                    day: 31,
+                    birth_year: None,
+                    notes: "".into(),
+                    created_by: "tester".into(),
+                },
+                1_798_000_000
+            )
+            .is_err()
+        );
+        assert!(
+            db.create_birthday(
+                &NewBirthday {
+                    name: "Ugyldig".into(),
+                    month: 5,
+                    day: 10,
+                    birth_year: Some(1800),
+                    notes: "".into(),
+                    created_by: "tester".into(),
+                },
+                1_798_000_000
+            )
+            .is_err()
+        );
+
+        let b_plain = db
+            .create_birthday(
+                &NewBirthday {
+                    name: "Kari".into(),
+                    month: 2,
+                    day: 26,
+                    birth_year: None,
+                    notes: "Søster".into(),
+                    created_by: "tester".into(),
+                },
+                1_798_000_000,
+            )
+            .unwrap();
+        let b_age = db
+            .create_birthday(
+                &NewBirthday {
+                    name: "Ola".into(),
+                    month: 1,
+                    day: 5,
+                    birth_year: Some(1977),
+                    notes: "".into(),
+                    created_by: "tester".into(),
+                },
+                1_798_000_000,
+            )
+            .unwrap();
+        let b_leap = db
+            .create_birthday(
+                &NewBirthday {
+                    name: "Per".into(),
+                    month: 2,
+                    day: 29,
+                    birth_year: Some(2000),
+                    notes: "".into(),
+                    created_by: "tester".into(),
+                },
+                1_798_000_000,
+            )
+            .unwrap();
+        assert_eq!(db.list_all_birthdays().unwrap().len(), 3);
+
+        // 15 days before Feb 26 (Feb 11 23:59 CET) -> NOT shown yet
+        let snap_15 = db
+            .board_snapshot(oslo_ts(2027, 2, 11, 23, 59, 1), vec![])
+            .unwrap();
+        assert!(snap_15.events.is_empty());
+
+        // 14 days before Feb 26 (Feb 12 00:00 CET) -> Kari shown (Per is Feb 28 in non-leap 2027, 16 days out)
+        let snap_14 = db
+            .board_snapshot(oslo_ts(2027, 2, 12, 0, 0, 1), vec![])
+            .unwrap();
+        assert_eq!(snap_14.events.len(), 1);
+        assert_eq!(snap_14.events[0].id, -b_plain.id);
+        assert_eq!(snap_14.events[0].title, "🎂 Kari har bursdag");
+        assert_eq!(snap_14.events[0].notes, "Søster");
+        assert_eq!(snap_14.events[0].kind.as_deref(), Some("birthday"));
+        assert!(snap_14.events[0].all_day);
+
+        // Same-day regular event at 09:00 CET sorts AFTER Kari's birthday on Feb 26
+        db.create_event(
+            &NewEvent {
+                title: "Legetime".into(),
+                starts_at: oslo_ts(2027, 2, 26, 9, 0, 1),
+                ends_at: None,
+                notes: "".into(),
+                created_by: "tester".into(),
+            },
+            1_798_000_000,
+        )
+        .unwrap();
+
+        // Mid-day on the birthday (15:00 CET): birthday sorts before same-day regular event
+        let snap_midday = db
+            .board_snapshot(oslo_ts(2027, 2, 26, 15, 0, 1), vec![])
+            .unwrap();
+        assert_eq!(snap_midday.events[0].title, "🎂 Kari har bursdag");
+        assert_eq!(snap_midday.events[1].title, "Legetime");
+        // Leap-day Per is celebrated Feb 28 in non-leap 2027 (2 days away)
+        assert_eq!(snap_midday.events[2].id, -b_leap.id);
+        assert_eq!(snap_midday.events[2].title, "🎂 Per fyller 27 år");
+
+        // Still visible at 23:59 CET on the birthday itself (even after morning events age out)
+        let snap_day = db
+            .board_snapshot(oslo_ts(2027, 2, 26, 23, 59, 1), vec![])
+            .unwrap();
+        assert_eq!(snap_day.events[0].title, "🎂 Kari har bursdag");
+        assert_eq!(snap_day.events[1].id, -b_leap.id);
+
+        // At 00:00 CET the day after (Feb 27), Kari's birthday clears immediately
+        let snap_after = db
+            .board_snapshot(oslo_ts(2027, 2, 27, 0, 0, 1), vec![])
+            .unwrap();
+        assert!(snap_after.events.iter().all(|e| e.id != -b_plain.id));
+        assert!(snap_after.events.iter().any(|e| e.id == -b_leap.id));
+
+        // Cross-year rollover: on Dec 25, 2026, Ola's Jan 5 birthday shows turning 50 in 2027!
+        let snap_dec = db
+            .board_snapshot(oslo_ts(2026, 12, 25, 12, 0, 1), vec![])
+            .unwrap();
+        assert_eq!(snap_dec.events.len(), 1);
+        assert_eq!(snap_dec.events[0].id, -b_age.id);
+        assert_eq!(snap_dec.events[0].title, "🎂 Ola fyller 50 år");
+
+        // DST summer test (CEST = UTC+2): July 20 birthday still visible at 23:30 CEST (21:30 UTC),
+        // cleared at 00:05 CEST July 21 (22:05 UTC July 20)
+        let b_summer = db
+            .create_birthday(
+                &NewBirthday {
+                    name: "Sommer".into(),
+                    month: 7,
+                    day: 20,
+                    birth_year: None,
+                    notes: "".into(),
+                    created_by: "tester".into(),
+                },
+                1_798_000_000,
+            )
+            .unwrap();
+        let snap_cest_late = db
+            .board_snapshot(oslo_ts(2027, 7, 20, 23, 30, 2), vec![])
+            .unwrap();
+        assert!(snap_cest_late.events.iter().any(|e| e.id == -b_summer.id));
+        let snap_cest_after = db
+            .board_snapshot(oslo_ts(2027, 7, 21, 0, 5, 2), vec![])
+            .unwrap();
+        assert!(snap_cest_after.events.iter().all(|e| e.id != -b_summer.id));
+
+        assert!(db.delete_birthday(b_summer.id).unwrap());
+        assert!(!db.delete_birthday(b_summer.id).unwrap());
     }
 }

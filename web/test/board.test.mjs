@@ -523,3 +523,100 @@ test("urgent situations render calm amber badge-warn and expand buttons show hid
   assert.equal(elements.get("btn-expand-situations").textContent, "Åpne");
   assert.equal(elements.get("btn-expand-messages").textContent, "Åpne");
 });
+
+test("all-day birthdays format without clock times and render festive border + today badge", () => {
+  // Birthday on 2027-02-26 (12:00 UTC)
+  const bdaySec = Math.floor(Date.UTC(2027, 1, 26, 12, 0, 0) / 1000);
+  const now14DaysBefore = Date.UTC(2027, 1, 12, 12, 0, 0);
+  const now1DayBefore = Date.UTC(2027, 1, 25, 12, 0, 0);
+  const nowSameDay = Date.UTC(2027, 1, 26, 10, 0, 0);
+
+  assert.equal(Core.formatEventWhen(bdaySec, now14DaysBefore, true), "Om 14 dager (26. feb)");
+  assert.equal(Core.formatEventWhen(bdaySec, now1DayBefore, true), "I morgen · 26. feb");
+  assert.equal(Core.formatEventWhen(bdaySec, nowSameDay, true), "I dag · 26. feb");
+  // Untrusted RTC falls back to literal date without clock time
+  const untrusted = Core.formatEventWhen(bdaySec, Date.UTC(2020, 0, 1), true);
+  assert.equal(untrusted, "26. februar");
+  assert.doesNotMatch(untrusted, /kl\./);
+
+  // Simulated DOM render check
+  const elements = new Map();
+  const mkEl = (id) => {
+    const classes = new Set();
+    return {
+      id,
+      innerHTML: "",
+      textContent: "",
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, f) { if (f) classes.add(c); else classes.delete(c); },
+        contains(c) { return classes.has(c); }
+      }
+    };
+  };
+  for (const id of [
+    "night-dim", "ambient-date", "ambient-time", "sync-pill", "tv-status-pill",
+    "btn-open-chat", "rail-tab-chat", "btn-expand-situations", "btn-expand-messages",
+    "btn-expand-schedule", "overview-grid", "focus-shell", "zone-situations",
+    "zone-schedule", "zone-messages", "zone-tv", "focus-title", "focus-content"
+  ]) {
+    elements.set(id, mkEl(id));
+  }
+
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [nowSameDay])); }
+    static now() { return nowSameDay; }
+  }
+
+  const ctx = {
+    Date: FakeDate, Math, Number, String, Boolean, Array, Object, Error, JSON,
+    location: { hostname: "v10.appassets.dadboard.internal" },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    document: {
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    },
+    DadboardCore: Core,
+    DadboardSudoku: Sudoku,
+    Dadboard: {
+      ready: () => {},
+      heartbeat: () => {},
+      ackDataRender: () => {},
+      ackItem: () => {},
+      triggerTv: () => {}
+    }
+  };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(rootDir, "app", "app.js"), "utf8"), ctx);
+
+  const upcomingSec = Math.floor(Date.UTC(2027, 2, 1, 12, 0, 0) / 1000);
+  const board = {
+    generated_at: Math.floor(nowSameDay / 1000),
+    content_hash: "aaaa2222bbbb3333cccc4444dddd5555",
+    night_dim_start_hour: 23,
+    night_dim_end_hour: 6,
+    night_dim_end_minute: 30,
+    situations: [],
+    events: [
+      { id: -1, title: "🎂 Kari har bursdag", starts_at: bdaySec, notes: "", kind: "birthday", all_day: true },
+      { id: -2, title: "🎂 Ola fyller 50 år", starts_at: upcomingSec, notes: "", kind: "birthday", all_day: true }
+    ],
+    messages: [],
+    tv_channels: []
+  };
+  assert.equal(ctx.DadboardApp.receiveBoardJson(JSON.stringify(board)), true);
+  const html = elements.get("zone-schedule").innerHTML;
+  assert.match(html, /list-row-birthday-today/);
+  assert.match(html, /badge-birthday-today/);
+  assert.match(html, /🎉 I dag!/);
+  assert.match(html, /I dag · 26\. feb/);
+  assert.match(html, /Om 3 dager \(1\. mar\)/);
+  assert.doesNotMatch(html, /kl\./);
+});

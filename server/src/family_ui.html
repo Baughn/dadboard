@@ -90,6 +90,37 @@
     </section>
 
     <section class="card">
+      <h2>🎂 Bursdager (familie &amp; venner)</h2>
+      <div class="meta" style="margin-bottom: 8px;">Vises i «I dag &amp; Uken» fra 14 dager før og ut bursdagen (forsvinner dagen etter).</div>
+      <div id="birthdays-list"></div>
+      <form onsubmit="addBirthday(event)">
+        <label>Navn<input name="name" placeholder="Ola Nordmann" required /></label>
+        <div class="row">
+          <label style="flex:1;min-width:90px;">Dag<input name="day" type="number" min="1" max="31" placeholder="15" required /></label>
+          <label style="flex:2;min-width:140px;">Måned
+            <select name="month" required>
+              <option value="1">Januar</option>
+              <option value="2">Februar</option>
+              <option value="3">Mars</option>
+              <option value="4">April</option>
+              <option value="5">Mai</option>
+              <option value="6">Juni</option>
+              <option value="7">Juli</option>
+              <option value="8">August</option>
+              <option value="9">September</option>
+              <option value="10">Oktober</option>
+              <option value="11">November</option>
+              <option value="12">Desember</option>
+            </select>
+          </label>
+        </div>
+        <label>Fødselsår (valgfritt — viser alder)<input name="birth_year" type="number" min="1900" max="2100" placeholder="1975" /></label>
+        <label>Notat (valgfritt)<input name="notes" placeholder="Barnebarn / venn" /></label>
+        <button type="submit">Legg til bursdag</button>
+      </form>
+    </section>
+
+    <section class="card">
       <h2>Hilsen fra familien &amp; e-postkø</h2>
       <div class="row" style="margin-bottom: 10px;">
         <span id="imap-status" class="pill">Gmail IMAP: sjekker…</span>
@@ -163,6 +194,15 @@
           <button class="secondary" onclick="delEvent(${Number(ev.id)})">Slett</button>
         </div>
       `).join("") || '<div class="meta">Ingen avtaler ennå</div>';
+
+      const MONTHS_NO = ["", "jan", "feb", "mar", "apr", "mai", "jun", "jul", "aug", "sep", "okt", "nov", "des"];
+      document.getElementById("birthdays-list").innerHTML = (data.all_birthdays || []).map(b => `
+        <div class="item">
+          <strong>🎂 ${escapeHtml(b.name)}</strong> — ${Number(b.day)}. ${MONTHS_NO[Number(b.month)] || Number(b.month)}${b.birth_year ? " (f. " + Number(b.birth_year) + ")" : ""}
+          ${b.notes ? `<div class="meta">${escapeHtml(b.notes)}</div>` : ""}
+          <button class="secondary" onclick="delBirthday(${Number(b.id)})">Slett</button>
+        </div>
+      `).join("") || '<div class="meta">Ingen bursdager registrert ennå</div>';
 
       const imapEl = document.getElementById("imap-status");
       imapEl.textContent = data.imap_configured ? "Gmail IMAP: Aktiv" : "Gmail IMAP: Ikke konfigurert";
@@ -254,6 +294,34 @@
 
     async function delEvent(id) {
       await fetch("/api/family/events/" + id, { method: "DELETE" });
+      load();
+    }
+
+    async function addBirthday(ev) {
+      ev.preventDefault();
+      const f = ev.target;
+      const yearRaw = (f.birth_year.value || "").trim();
+      const res = await fetch("/api/family/birthdays", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          name: f.name.value,
+          day: Number(f.day.value),
+          month: Number(f.month.value),
+          birth_year: yearRaw ? Number(yearRaw) : null,
+          notes: f.notes.value || ""
+        })
+      });
+      if (!res.ok) {
+        alert(await res.text());
+        return;
+      }
+      f.reset();
+      load();
+    }
+
+    async function delBirthday(id) {
+      await fetch("/api/family/birthdays/" + id, { method: "DELETE" });
       load();
     }
 

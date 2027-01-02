@@ -111,9 +111,18 @@ def cmd_overview(args):
     print(f"\nUpcoming Events ({len(evs)}):")
     for ev in evs:
         end = f"–{fmt_ts(ev['ends_at'])}" if ev.get("ends_at") else ""
-        print(f"  #{ev['id']} [{fmt_ts(ev.get('starts_at'))}{end}] {ev['title']}")
+        tag = "[birthday] " if ev.get("kind") == "birthday" else ""
+        print(f"  #{ev['id']} {tag}[{fmt_ts(ev.get('starts_at'))}{end}] {ev['title']}")
         if ev.get("notes"):
             print(f"      {ev['notes']}")
+
+    bdays = data.get("all_birthdays", [])
+    if bdays:
+        print(f"\nSaved Birthdays ({len(bdays)}):")
+        for b in bdays:
+            yr = f" (b. {b['birth_year']})" if b.get("birth_year") else ""
+            note = f" — {b['notes']}" if b.get("notes") else ""
+            print(f"  #{b['id']} {b['day']:02d}.{b['month']:02d} {b['name']}{yr}{note}")
 
     msgs = board.get("messages", [])
     print(f"\nApproved Wall Messages ({len(msgs)}):")
@@ -160,6 +169,31 @@ def cmd_add_event(args):
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+def cmd_birthdays(args):
+    _, data, _ = api_request("GET", "/api/family/birthdays", timeout=10)
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return
+    print(f"Saved Birthdays ({len(data)}):")
+    for b in data:
+        yr = f" (b. {b['birth_year']})" if b.get("birth_year") else ""
+        note = f" — {b['notes']}" if b.get("notes") else ""
+        print(f"  #{b['id']} {b['day']:02d}.{b['month']:02d} {b['name']}{yr}{note}")
+
+
+def cmd_add_birthday(args):
+    payload = {
+        "name": args.name,
+        "month": args.month,
+        "day": args.day,
+        "birth_year": args.year,
+        "notes": args.notes or "",
+    }
+    headers = {"Remote-User": args.by} if args.by else {}
+    _, res, _ = api_request("POST", "/api/family/birthdays", payload=payload, headers=headers)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
 def cmd_add_message(args):
     payload = {
         "kind": args.kind,
@@ -193,7 +227,12 @@ def cmd_summary(args):
 
 
 def cmd_delete(args):
-    plural = {"situation": "situations", "event": "events", "message": "messages"}[args.kind]
+    plural = {
+        "situation": "situations",
+        "event": "events",
+        "birthday": "birthdays",
+        "message": "messages",
+    }[args.kind]
     status, _, _ = api_request("DELETE", f"/api/family/{plural}/{args.id}")
     print(f"Deleted {args.kind} #{args.id} (HTTP {status})")
 
@@ -291,6 +330,19 @@ def main():
     sp.add_argument("--by", default="Familie")
     sp.set_defaults(func=cmd_add_event)
 
+    sp = sub.add_parser("birthdays", help="List all recurring family/friend birthdays")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_birthdays)
+
+    sp = sub.add_parser("add-birthday", help="Add a recurring birthday (shown 14 days upfront)")
+    sp.add_argument("--name", required=True)
+    sp.add_argument("--month", type=int, required=True)
+    sp.add_argument("--day", type=int, required=True)
+    sp.add_argument("--year", type=int, help="Optional birth year (shows turning age)")
+    sp.add_argument("--notes", default="")
+    sp.add_argument("--by", default="Familie")
+    sp.set_defaults(func=cmd_add_birthday)
+
     sp = sub.add_parser("add-message", help="Create a family_note, email, or sms message")
     sp.add_argument("--kind", default="family_note", choices=["family_note", "email", "sms"])
     sp.add_argument("--sender", required=True)
@@ -311,8 +363,8 @@ def main():
     sp.add_argument("text")
     sp.set_defaults(func=cmd_summary)
 
-    sp = sub.add_parser("delete", help="Delete a situation, event, or message")
-    sp.add_argument("kind", choices=["situation", "event", "message"])
+    sp = sub.add_parser("delete", help="Delete a situation, event, birthday, or message")
+    sp.add_argument("kind", choices=["situation", "event", "birthday", "message"])
     sp.add_argument("id", type=int)
     sp.set_defaults(func=cmd_delete)
 
