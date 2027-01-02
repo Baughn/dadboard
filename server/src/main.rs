@@ -15,6 +15,7 @@ use dadboard_server::bundle::{
 };
 use dadboard_server::db::{Database, FamilyContact, StoredBundle};
 use dadboard_server::diag::DiagLog;
+use dadboard_server::digest::{DigestConfig, due_week_key, send_weekly_digest_now};
 use dadboard_server::http::{AppState, ServerToTabletMsg, build_router, write_agent_trigger};
 use dadboard_server::imap::{ImapConfig, poll_imap_once};
 use dadboard_server::tunnel::TunnelHub;
@@ -191,6 +192,7 @@ async fn cmd_serve() -> Result<()> {
         &std::env::var("DADBOARD_FAMILY_CONTACTS").unwrap_or_default(),
     );
     let imap_cfg = ImapConfig::from_env();
+    let digest_cfg = DigestConfig::from_env();
     let trigger_dir = std::env::var("DADBOARD_AGENT_TRIGGER_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -208,6 +210,7 @@ async fn cmd_serve() -> Result<()> {
         tunnel,
         diag: diag.clone(),
         imap: imap_cfg.clone(),
+        digest: digest_cfg.clone(),
         trigger_dir: trigger_dir.clone(),
         apk_dir,
         alerts: alerts.clone(),
@@ -283,6 +286,70 @@ async fn cmd_serve() -> Result<()> {
                         if let Some(ev) = alert {
                             let _ = sink_imap.send(&ev).await;
                         }
+                    }
+                }
+            }
+        });
+    }
+
+    // Background weekly email digest scheduler (ticks every 60s; sends once per ISO week)
+    if let Some(dcfg) = digest_cfg {
+        tracing::info!(
+            schedule = %dcfg.schedule_label(),
+            recipients = dcfg.recipients.len(),
+            host = %dcfg.smtp_host,
+            "Weekly email digest enabled"
+        );
+        let state_digest = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let now = Utc::now().timestamp();
+                let last_week = state_digest
+                    .db
+                    .get_digest_state()
+                    .ok()
+                    .and_then(|s| s.last_sent_week);
+                let Some(week_key) = due_week_key(&dcfg, now, last_week.as_deref()) else {
+                    continue;
+                };
+                let online = state_digest.tunnel.is_tablet_connected();
+                if online {
+                    state_digest.notify_tablet(ServerToTabletMsg::RequestScreenshot);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                let send_ts = Utc::now().timestamp();
+                match send_weekly_digest_now(
+                    &dcfg,
+                    &state_digest.db,
+                    &state_digest.family_contacts,
+                    online,
+                    send_ts,
+                    Some(&week_key),
+                )
+                .await
+                {
+                    Ok(rep) => {
+                        tracing::info!(
+                            %week_key,
+                            recipients = rep.recipient_count,
+                            screenshot = rep.screenshot_attached,
+                            "Weekly digest email sent"
+                        );
+                        state_digest.diag.push(
+                            "digest",
+                            format!(
+                                "weekly send ok ({week_key}): recipients={}, screenshot={}",
+                                rep.recipient_count, rep.screenshot_attached
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, %week_key, "Weekly digest send failed");
+                        state_digest
+                            .diag
+                            .push("digest", format!("weekly send FAILED ({week_key}): {err}"));
                     }
                 }
             }

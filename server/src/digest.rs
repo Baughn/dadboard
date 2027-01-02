@@ -1,0 +1,1153 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use chrono::{Datelike, NaiveDate, Timelike, Weekday};
+use rustls_pki_types::ServerName;
+use serde::Serialize;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+use crate::db::{
+    Birthday, BoardSnapshot, Database, TabletTelemetry, oslo_datetime, oslo_offset_secs,
+    upcoming_birthday_occurrence,
+};
+
+const SMTP_IO_TIMEOUT: Duration = Duration::from_secs(20);
+const FRESH_SCREENSHOT_MAX_AGE_SECS: i64 = 600;
+
+#[derive(Debug, Clone)]
+pub struct DigestConfig {
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_user: String,
+    pub smtp_pass: String,
+    pub from_addr: String,
+    pub recipients: Vec<String>,
+    pub weekday: Weekday,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DigestSendReport {
+    pub sent_at: i64,
+    pub recipient_count: usize,
+    pub screenshot_attached: bool,
+    pub subject: String,
+}
+
+impl DigestConfig {
+    /// Reads optional weekly email digest config from environment variables:
+    /// - `DADBOARD_DIGEST_TO`: comma-separated strict recipient allowlist (required; fails closed if empty)
+    /// - `DADBOARD_DIGEST_SCHEDULE`: optional `"<Mon..Sun> <HH:MM>"` in Europe/Oslo time (default `"Sun 08:00"`)
+    /// - `DADBOARD_SMTP_HOST` / `DADBOARD_SMTP_PORT` (defaults: `smtp.gmail.com` / `465`)
+    /// - `DADBOARD_SMTP_USER` / `DADBOARD_SMTP_PASS` (defaults to `DADBOARD_IMAP_USER` / `DADBOARD_IMAP_PASS`)
+    /// - `DADBOARD_SMTP_FROM` (defaults to `DADBOARD_SMTP_USER`)
+    pub fn from_env() -> Option<Self> {
+        let raw_to = std::env::var("DADBOARD_DIGEST_TO").ok()?;
+        let recipients = parse_recipient_allowlist(&raw_to);
+        if recipients.is_empty() {
+            return None;
+        }
+        let smtp_user = std::env::var("DADBOARD_SMTP_USER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("DADBOARD_IMAP_USER")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })?
+            .trim()
+            .to_string();
+        let smtp_pass = std::env::var("DADBOARD_SMTP_PASS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("DADBOARD_IMAP_PASS")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })?
+            .trim()
+            .to_string();
+        let from_addr = std::env::var("DADBOARD_SMTP_FROM")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| smtp_user.clone())
+            .trim()
+            .to_string();
+        if !is_valid_email_addr(&from_addr) {
+            tracing::warn!("DADBOARD_SMTP_FROM / SMTP user is not a valid email address; digest disabled");
+            return None;
+        }
+        let smtp_host = std::env::var("DADBOARD_SMTP_HOST")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "smtp.gmail.com".to_string())
+            .trim()
+            .to_string();
+        let smtp_port = std::env::var("DADBOARD_SMTP_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .unwrap_or(465);
+
+        let schedule_raw = std::env::var("DADBOARD_DIGEST_SCHEDULE")
+            .unwrap_or_else(|_| "Sun 08:00".to_string());
+        let (weekday, hour, minute) = match parse_schedule(&schedule_raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(%err, raw = %schedule_raw, "Invalid DADBOARD_DIGEST_SCHEDULE; falling back to Sun 08:00");
+                (Weekday::Sun, 8, 0)
+            }
+        };
+
+        Some(Self {
+            smtp_host,
+            smtp_port,
+            smtp_user,
+            smtp_pass,
+            from_addr,
+            recipients,
+            weekday,
+            hour,
+            minute,
+        })
+    }
+
+    pub fn schedule_label(&self) -> String {
+        let day_no = match self.weekday {
+            Weekday::Mon => "Mandag",
+            Weekday::Tue => "Tirsdag",
+            Weekday::Wed => "Onsdag",
+            Weekday::Thu => "Torsdag",
+            Weekday::Fri => "Fredag",
+            Weekday::Sat => "Lørdag",
+            Weekday::Sun => "Søndag",
+        };
+        format!("{day_no} kl. {:02}:{:02}", self.hour, self.minute)
+    }
+}
+
+pub fn is_valid_email_addr(addr: &str) -> bool {
+    let s = addr.trim();
+    if s.is_empty() || s.len() > 254 {
+        return false;
+    }
+    if s.bytes()
+        .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'<' | b'>' | b',' | b';' | b'"' | b'\\'))
+    {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+}
+
+pub fn parse_recipient_allowlist(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';']) {
+        let trimmed = part.trim();
+        if is_valid_email_addr(trimmed) && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub fn parse_schedule(raw: &str) -> Result<(Weekday, u32, u32)> {
+    let mut parts = raw.split_whitespace();
+    let day_str = parts.next().context("missing weekday")?;
+    let time_str = parts.next().context("missing HH:MM time")?;
+    if parts.next().is_some() {
+        bail!("unexpected extra tokens in schedule");
+    }
+    let weekday = match day_str.to_ascii_lowercase().as_str() {
+        "mon" | "monday" | "man" | "mandag" => Weekday::Mon,
+        "tue" | "tuesday" | "tir" | "tirsdag" => Weekday::Tue,
+        "wed" | "wednesday" | "ons" | "onsdag" => Weekday::Wed,
+        "thu" | "thursday" | "tor" | "torsdag" => Weekday::Thu,
+        "fri" | "friday" | "fre" | "fredag" => Weekday::Fri,
+        "sat" | "saturday" | "lør" | "lørdag" | "lor" | "lordag" => Weekday::Sat,
+        "sun" | "sunday" | "søn" | "søndag" | "son" | "sondag" => Weekday::Sun,
+        other => bail!("unknown weekday: {other}"),
+    };
+    let (h_str, m_str) = time_str.split_once(':').context("expected HH:MM")?;
+    let hour: u32 = h_str.parse().context("invalid hour")?;
+    let minute: u32 = m_str.parse().context("invalid minute")?;
+    if hour > 23 || minute > 59 {
+        bail!("time out of range: {hour:02}:{minute:02}");
+    }
+    Ok((weekday, hour, minute))
+}
+
+/// Returns `Some(iso_week_key)` (e.g. `"2027-W01"`) when `now_utc` is on or past the configured
+/// Europe/Oslo weekday+time and that ISO week has not been sent yet.
+pub fn due_week_key(cfg: &DigestConfig, now_utc: i64, last_sent_week: Option<&str>) -> Option<String> {
+    let oslo_dt = oslo_datetime(now_utc)?;
+    if oslo_dt.weekday() != cfg.weekday {
+        return None;
+    }
+    if (oslo_dt.hour(), oslo_dt.minute()) < (cfg.hour, cfg.minute) {
+        return None;
+    }
+    let iw = oslo_dt.date().iso_week();
+    let key = format!("{:04}-W{:02}", iw.year(), iw.week());
+    if last_sent_week == Some(key.as_str()) {
+        return None;
+    }
+    Some(key)
+}
+
+fn format_oslo_datetime(ts: i64) -> String {
+    match oslo_datetime(ts) {
+        Some(dt) => {
+            let mon = month_short_no(dt.month());
+            format!(
+                "{}. {} {} kl. {:02}:{:02}",
+                dt.day(),
+                mon,
+                dt.year(),
+                dt.hour(),
+                dt.minute()
+            )
+        }
+        None => "—".to_string(),
+    }
+}
+
+fn format_oslo_date(ts: i64) -> String {
+    match oslo_datetime(ts) {
+        Some(dt) => format!("{}. {} {}", dt.day(), month_short_no(dt.month()), dt.year()),
+        None => "—".to_string(),
+    }
+}
+
+fn month_short_no(m: u32) -> &'static str {
+    match m {
+        1 => "jan",
+        2 => "feb",
+        3 => "mar",
+        4 => "apr",
+        5 => "mai",
+        6 => "jun",
+        7 => "jul",
+        8 => "aug",
+        9 => "sep",
+        10 => "okt",
+        11 => "nov",
+        12 => "des",
+        _ => "?",
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn encode_rfc2047_b(s: &str) -> String {
+    format!("=?UTF-8?B?{}?=", B64.encode(s.as_bytes()))
+}
+
+fn wrap_base64_76(bytes: &[u8]) -> String {
+    let b64 = B64.encode(bytes);
+    let mut out = String::with_capacity(b64.len() + b64.len() / 38 + 2);
+    for chunk in b64.as_bytes().chunks(76) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn format_rfc2822_date(now_utc: i64) -> String {
+    let offset = oslo_offset_secs(now_utc);
+    let tz_label = if offset == 7200 { "+0200" } else { "+0100" };
+    match oslo_datetime(now_utc) {
+        Some(dt) => {
+            let dow = match dt.weekday() {
+                Weekday::Mon => "Mon",
+                Weekday::Tue => "Tue",
+                Weekday::Wed => "Wed",
+                Weekday::Thu => "Thu",
+                Weekday::Fri => "Fri",
+                Weekday::Sat => "Sat",
+                Weekday::Sun => "Sun",
+            };
+            let mon = match dt.month() {
+                1 => "Jan",
+                2 => "Feb",
+                3 => "Mar",
+                4 => "Apr",
+                5 => "May",
+                6 => "Jun",
+                7 => "Jul",
+                8 => "Aug",
+                9 => "Sep",
+                10 => "Oct",
+                11 => "Nov",
+                12 => "Dec",
+                _ => "Jan",
+            };
+            format!(
+                "{dow}, {:02} {mon} {:04} {:02}:{:02}:{:02} {tz_label}",
+                dt.day(),
+                dt.year(),
+                dt.hour(),
+                dt.minute(),
+                dt.second()
+            )
+        }
+        None => "Thu, 01 Jan 1970 00:00:00 +0000".to_string(),
+    }
+}
+
+pub struct BuiltDigest {
+    pub subject: String,
+    pub raw_rfc5322: Vec<u8>,
+    pub screenshot_attached: bool,
+}
+
+pub fn build_digest_email(
+    from_addr: &str,
+    recipients: &[String],
+    now_utc: i64,
+    board: &BoardSnapshot,
+    all_birthdays: &[Birthday],
+    telemetry: &TabletTelemetry,
+    tablet_online: bool,
+    screenshot: Option<(i64, Vec<u8>)>,
+) -> BuiltDigest {
+    let date_label = format_oslo_date(now_utc);
+    let subject = format!("Dadboard — Ukentlig oversikt ({date_label})");
+
+    // Only attach a live screenshot when the tablet is online AND the capture is fresh.
+    let fresh_screenshot: Option<Vec<u8>> = if tablet_online {
+        screenshot.and_then(|(ts, bytes)| {
+            if !bytes.is_empty() && now_utc.saturating_sub(ts) <= FRESH_SCREENSHOT_MAX_AGE_SECS {
+                Some(bytes)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let screenshot_attached = fresh_screenshot.is_some();
+
+    let status_text = if tablet_online {
+        format!(
+            "Tavlen er tilkoblet (versjon {}, batteri {}%, sist kontakt {}).",
+            telemetry.active_version.as_deref().unwrap_or("—"),
+            telemetry
+                .battery_pct
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "—".to_string()),
+            telemetry
+                .last_heartbeat_at
+                .map(format_oslo_datetime)
+                .unwrap_or_else(|| "—".to_string())
+        )
+    } else {
+        format!(
+            "Tavlen er frakoblet akkurat nå (sist kontakt {}, batteri {}%). Skjermbilde legges bare ved når tavlen er på nett.",
+            telemetry
+                .last_heartbeat_at
+                .map(format_oslo_datetime)
+                .unwrap_or_else(|| "ukjent".to_string()),
+            telemetry
+                .battery_pct
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "—".to_string())
+        )
+    };
+
+    // Upcoming birthdays within next 60 days for family planning visibility
+    let upcoming_60d: Vec<(NaiveDate, i32, &Birthday)> = match oslo_datetime(now_utc) {
+        Some(dt) => {
+            let today = dt.date();
+            let mut list: Vec<(NaiveDate, i32, &Birthday)> = all_birthdays
+                .iter()
+                .filter_map(|b| {
+                    upcoming_birthday_occurrence(b.month, b.day, today, 60)
+                        .map(|(occ, yr)| (occ, yr, b))
+                })
+                .collect();
+            list.sort_by(|a, b| (a.0, &a.2.name).cmp(&(b.0, &b.2.name)));
+            list
+        }
+        None => Vec::new(),
+    };
+
+    // --- Plain text body ---
+    let mut text = String::new();
+    text.push_str(&format!("Dadboard — Ukentlig oversikt ({date_label})\n"));
+    text.push_str("==============================================\n\n");
+    text.push_str(&format!("STATUS:\n{status_text}\n\n"));
+
+    text.push_str(&format!("PÅGÅENDE & VIKTIG ({}):\n", board.situations.len()));
+    if board.situations.is_empty() {
+        text.push_str("- Ingen aktive saker akkurat nå.\n");
+    } else {
+        for (idx, s) in board.situations.iter().enumerate() {
+            let slot = if idx == 0 { "Forside" } else { "Åpne" };
+            let ack = if s.acked_at.is_some() { "sett" } else { "ny" };
+            text.push_str(&format!(
+                "- [{slot}, {ack}] {} ({})\n  {}\n  Utløper: {}\n",
+                s.title,
+                s.status_badge,
+                s.reassurance,
+                format_oslo_datetime(s.expires_at)
+            ));
+        }
+    }
+    text.push('\n');
+
+    text.push_str(&format!("I DAG & UKEN ({}):\n", board.events.len()));
+    if board.events.is_empty() {
+        text.push_str("- Ingen avtaler eller bursdager de neste 14 dagene.\n");
+    } else {
+        for ev in &board.events {
+            let when = if ev.all_day {
+                format_oslo_date(ev.starts_at)
+            } else {
+                format_oslo_datetime(ev.starts_at)
+            };
+            let note = if ev.notes.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", ev.notes)
+            };
+            text.push_str(&format!("- {when}: {}{note}\n", ev.title));
+        }
+    }
+    text.push('\n');
+
+    text.push_str(&format!("MELDINGER PÅ TAVLEN ({}):\n", board.messages.len()));
+    if board.messages.is_empty() {
+        text.push_str("- Ingen meldinger på tavlen.\n");
+    } else {
+        for (idx, m) in board.messages.iter().take(6).enumerate() {
+            let slot = if idx < 2 { "Forside" } else { "Åpne" };
+            text.push_str(&format!(
+                "- [{slot}] {}: {}\n",
+                m.sender, m.summary
+            ));
+        }
+    }
+    text.push('\n');
+
+    if !upcoming_60d.is_empty() {
+        text.push_str("KOMMENDE BURSDAGER (NESTE 60 DAGER):\n");
+        for (occ, yr, b) in &upcoming_60d {
+            let age = b
+                .birth_year
+                .filter(|by| *yr > *by)
+                .map(|by| format!(" (fyller {} år)", yr - by))
+                .unwrap_or_default();
+            let self_tag = if b.is_self { " [Pappas dag]" } else { "" };
+            text.push_str(&format!(
+                "- {:02}.{:02}: {}{age}{self_tag}\n",
+                occ.day(),
+                occ.month(),
+                b.name
+            ));
+        }
+        text.push('\n');
+    }
+
+    // --- HTML body ---
+    let mut html = String::new();
+    html.push_str(
+        "<!doctype html><html lang=\"no\"><body style=\"margin:0;padding:20px;background:#FAF8F4;color:#1A1A1A;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;\">",
+    );
+    html.push_str("<div style=\"max-width:680px;margin:0 auto;background:#FFFFFF;border:1px solid #E2DDD2;border-radius:14px;padding:22px;\">");
+    html.push_str(&format!(
+        "<h1 style=\"margin:0 0 8px;font-size:22px;\">Dadboard — Ukentlig oversikt ({})</h1>",
+        escape_html(&date_label)
+    ));
+    html.push_str(&format!(
+        "<p style=\"margin:0 0 16px;padding:10px 14px;border-radius:10px;background:{};color:{};font-size:14px;\">{}</p>",
+        if tablet_online { "#E3F3EA" } else { "#FBF0E4" },
+        if tablet_online { "#1D6B42" } else { "#8C4A18" },
+        escape_html(&status_text)
+    ));
+    if screenshot_attached {
+        html.push_str("<div style=\"margin:0 0 18px;\"><img src=\"cid:dadboard-screen@dadboard\" alt=\"Dadboard skjermbilde\" style=\"width:100%;border-radius:10px;border:1px solid #D8D1C4;display:block;\" /></div>");
+    }
+
+    // Situations HTML
+    html.push_str(&format!(
+        "<h2 style=\"margin:16px 0 8px;font-size:17px;border-bottom:2px solid #1D6B42;padding-bottom:4px;\">Pågående &amp; Viktig ({})</h2>",
+        board.situations.len()
+    ));
+    if board.situations.is_empty() {
+        html.push_str("<p style=\"color:#5B5852;font-size:14px;\">Ingen aktive saker akkurat nå.</p>");
+    } else {
+        for (idx, s) in board.situations.iter().enumerate() {
+            let slot = if idx == 0 { "Forside" } else { "Åpne" };
+            let ack = if s.acked_at.is_some() { "✓ Sett" } else { "Ny" };
+            html.push_str(&format!(
+                "<div style=\"background:#FAF8F4;border:1px solid #C8DFD0;border-radius:10px;padding:10px 12px;margin-bottom:8px;\">\
+                 <div style=\"font-weight:700;font-size:15px;\">{} <span style=\"font-weight:600;color:#1D6B42;\">({})</span></div>\
+                 <div style=\"font-size:14px;color:#4A463F;margin-top:4px;\">{}</div>\
+                 <div style=\"font-size:12px;color:#6E6A63;margin-top:4px;\">{} · {} · Utløper {}</div>\
+                 </div>",
+                escape_html(&s.title),
+                escape_html(&s.status_badge),
+                escape_html(&s.reassurance),
+                slot,
+                ack,
+                escape_html(&format_oslo_datetime(s.expires_at))
+            ));
+        }
+    }
+
+    // Events HTML
+    html.push_str(&format!(
+        "<h2 style=\"margin:16px 0 8px;font-size:17px;border-bottom:2px solid #22559C;padding-bottom:4px;\">I dag &amp; Uken ({})</h2>",
+        board.events.len()
+    ));
+    if board.events.is_empty() {
+        html.push_str("<p style=\"color:#5B5852;font-size:14px;\">Ingen avtaler eller bursdager de neste 14 dagene.</p>");
+    } else {
+        for ev in &board.events {
+            let is_bday = ev.kind.as_deref() == Some("birthday");
+            let when = if ev.all_day {
+                format_oslo_date(ev.starts_at)
+            } else {
+                format_oslo_datetime(ev.starts_at)
+            };
+            let style = if is_bday {
+                "background:#FFF8E7;border:1.5px solid #D99B26;border-left:6px solid #C85A32;border-radius:10px;padding:9px 12px;margin-bottom:8px;"
+            } else {
+                "background:#FAF8F4;border:1px solid #D8D1C4;border-radius:10px;padding:9px 12px;margin-bottom:8px;"
+            };
+            html.push_str(&format!(
+                "<div style=\"{style}\"><div style=\"font-weight:700;font-size:15px;\">{}</div>\
+                 <div style=\"font-size:13px;color:#4A463F;margin-top:2px;\">{}{}</div></div>",
+                escape_html(&ev.title),
+                escape_html(&when),
+                if ev.notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", escape_html(&ev.notes))
+                }
+            ));
+        }
+    }
+
+    // Messages HTML
+    html.push_str(&format!(
+        "<h2 style=\"margin:16px 0 8px;font-size:17px;border-bottom:2px solid #8C4A18;padding-bottom:4px;\">Meldinger på tavlen ({})</h2>",
+        board.messages.len()
+    ));
+    if board.messages.is_empty() {
+        html.push_str("<p style=\"color:#5B5852;font-size:14px;\">Ingen meldinger på tavlen.</p>");
+    } else {
+        for (idx, m) in board.messages.iter().take(6).enumerate() {
+            let slot = if idx < 2 { "Forside" } else { "Åpne" };
+            html.push_str(&format!(
+                "<div style=\"background:#FAF8F4;border:1px solid #D8D1C4;border-radius:10px;padding:9px 12px;margin-bottom:8px;\">\
+                 <div style=\"font-weight:700;font-size:14px;\">{} <span style=\"font-weight:500;color:#6E6A63;\">({slot})</span></div>\
+                 <div style=\"font-size:14px;color:#4A463F;margin-top:2px;\">{}</div></div>",
+                escape_html(&m.sender),
+                escape_html(&m.summary)
+            ));
+        }
+    }
+
+    if !upcoming_60d.is_empty() {
+        html.push_str("<h2 style=\"margin:16px 0 8px;font-size:17px;border-bottom:2px solid #C85A32;padding-bottom:4px;\">🎂 Kommende bursdager (neste 60 dager)</h2><ul style=\"margin:6px 0 0;padding-left:20px;font-size:14px;\">");
+        for (occ, yr, b) in &upcoming_60d {
+            let age = b
+                .birth_year
+                .filter(|by| *yr > *by)
+                .map(|by| format!(" (fyller {} år)", yr - by))
+                .unwrap_or_default();
+            let self_tag = if b.is_self { " — <em>Pappas dag</em>" } else { "" };
+            html.push_str(&format!(
+                "<li style=\"margin-bottom:4px;\"><strong>{:02}.{:02}</strong> — {}{}{}</li>",
+                occ.day(),
+                occ.month(),
+                escape_html(&b.name),
+                escape_html(&age),
+                self_tag
+            ));
+        }
+        html.push_str("</ul>");
+    }
+
+    html.push_str("</div></body></html>");
+
+    // --- Assemble RFC 5322 + MIME message ---
+    let mixed_boundary = format!("dadboard-mixed-{now_utc}");
+    let alt_boundary = format!("dadboard-alt-{now_utc}");
+    let mut raw = String::new();
+    raw.push_str(&format!("From: Dadboard <{from_addr}>\r\n"));
+    raw.push_str(&format!("To: {}\r\n", recipients.join(", ")));
+    raw.push_str(&format!("Subject: {}\r\n", encode_rfc2047_b(&subject)));
+    raw.push_str(&format!("Date: {}\r\n", format_rfc2822_date(now_utc)));
+    raw.push_str(&format!("Message-ID: <dadboard-digest-{now_utc}@dadboard.local>\r\n"));
+    raw.push_str("MIME-Version: 1.0\r\n");
+    raw.push_str(&format!(
+        "Content-Type: multipart/related; boundary=\"{mixed_boundary}\"\r\n\r\n"
+    ));
+
+    // Part 1: multipart/alternative (plain + html)
+    raw.push_str(&format!("--{mixed_boundary}\r\n"));
+    raw.push_str(&format!(
+        "Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
+    ));
+
+    raw.push_str(&format!("--{alt_boundary}\r\n"));
+    raw.push_str("Content-Type: text/plain; charset=\"utf-8\"\r\n");
+    raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+    raw.push_str(&wrap_base64_76(text.as_bytes()));
+
+    raw.push_str(&format!("--{alt_boundary}\r\n"));
+    raw.push_str("Content-Type: text/html; charset=\"utf-8\"\r\n");
+    raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+    raw.push_str(&wrap_base64_76(html.as_bytes()));
+
+    raw.push_str(&format!("--{alt_boundary}--\r\n"));
+
+    // Part 2 (optional): live PixelCopy JPEG inline attachment
+    if let Some(jpeg) = fresh_screenshot {
+        raw.push_str(&format!("--{mixed_boundary}\r\n"));
+        raw.push_str("Content-Type: image/jpeg; name=\"dadboard-skjermbilde.jpg\"\r\n");
+        raw.push_str("Content-Transfer-Encoding: base64\r\n");
+        raw.push_str("Content-Disposition: inline; filename=\"dadboard-skjermbilde.jpg\"\r\n");
+        raw.push_str("Content-ID: <dadboard-screen@dadboard>\r\n\r\n");
+        raw.push_str(&wrap_base64_76(&jpeg));
+    }
+
+    raw.push_str(&format!("--{mixed_boundary}--\r\n"));
+
+    BuiltDigest {
+        subject,
+        raw_rfc5322: raw.into_bytes(),
+        screenshot_attached,
+    }
+}
+
+pub async fn send_weekly_digest_now(
+    cfg: &DigestConfig,
+    db: &Database,
+    family_contacts: &[crate::db::FamilyContact],
+    tablet_online: bool,
+    now_utc: i64,
+    week_key_to_mark: Option<&str>,
+) -> Result<DigestSendReport> {
+    let board = db.board_snapshot(now_utc, family_contacts.to_vec())?;
+    let all_birthdays = db.list_all_birthdays()?;
+    let telemetry = db.get_telemetry()?;
+    let screenshot = db.get_screenshot()?;
+
+    let built = build_digest_email(
+        &cfg.from_addr,
+        &cfg.recipients,
+        now_utc,
+        &board,
+        &all_birthdays,
+        &telemetry,
+        tablet_online,
+        screenshot,
+    );
+
+    match send_via_smtps(cfg, &built.raw_rfc5322).await {
+        Ok(()) => {
+            let _ = db.record_digest_sent(now_utc, week_key_to_mark);
+            Ok(DigestSendReport {
+                sent_at: now_utc,
+                recipient_count: cfg.recipients.len(),
+                screenshot_attached: built.screenshot_attached,
+                subject: built.subject,
+            })
+        }
+        Err(err) => {
+            let _ = db.record_digest_error(&err.to_string());
+            Err(err)
+        }
+    }
+}
+
+async fn send_via_smtps(cfg: &DigestConfig, raw_rfc5322: &[u8]) -> Result<()> {
+    let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls_cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .context("configure rustls TLS versions")?
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+
+    let tcp = tokio::time::timeout(
+        SMTP_IO_TIMEOUT,
+        TcpStream::connect((cfg.smtp_host.as_str(), cfg.smtp_port)),
+    )
+    .await
+    .context("SMTP TCP connect timeout")?
+    .with_context(|| format!("connect to {}:{}", cfg.smtp_host, cfg.smtp_port))?;
+
+    let server_name = ServerName::try_from(cfg.smtp_host.clone())
+        .map_err(|_| anyhow::anyhow!("invalid SMTP TLS hostname: {}", cfg.smtp_host))?;
+    let tls = tokio::time::timeout(SMTP_IO_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .context("SMTP TLS handshake timeout")?
+        .context("SMTP TLS handshake failed")?;
+
+    smtp_session(
+        tls,
+        &cfg.smtp_user,
+        &cfg.smtp_pass,
+        &cfg.from_addr,
+        &cfg.recipients,
+        raw_rfc5322,
+    )
+    .await
+}
+
+async fn smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    user: &str,
+    pass: &str,
+    from_addr: &str,
+    recipients: &[String],
+    raw_rfc5322: &[u8],
+) -> Result<()> {
+    if recipients.is_empty() {
+        bail!("no recipients configured");
+    }
+    if !is_valid_email_addr(from_addr) {
+        bail!("invalid MAIL FROM address");
+    }
+    for r in recipients {
+        if !is_valid_email_addr(r) {
+            bail!("invalid RCPT TO address: {r}");
+        }
+    }
+
+    let mut reader = BufReader::new(stream);
+    let (code, text) = read_smtp_reply(&mut reader).await?;
+    if code != 220 {
+        bail!("unexpected SMTP greeting ({code}): {text}");
+    }
+
+    send_smtp_cmd(&mut reader, "EHLO dadboard.local").await?;
+    let (code, text) = read_smtp_reply(&mut reader).await?;
+    if code != 250 {
+        bail!("EHLO rejected ({code}): {text}");
+    }
+
+    let mut auth_buf = Vec::with_capacity(user.len() + pass.len() + 2);
+    auth_buf.push(0);
+    auth_buf.extend_from_slice(user.as_bytes());
+    auth_buf.push(0);
+    auth_buf.extend_from_slice(pass.as_bytes());
+    let auth_b64 = B64.encode(&auth_buf);
+    send_smtp_cmd(&mut reader, &format!("AUTH PLAIN {auth_b64}")).await?;
+    let (code, text) = read_smtp_reply(&mut reader).await?;
+    if code != 235 {
+        bail!("SMTP AUTH PLAIN failed ({code}): {text}");
+    }
+
+    send_smtp_cmd(&mut reader, &format!("MAIL FROM:<{from_addr}>")).await?;
+    let (code, text) = read_smtp_reply(&mut reader).await?;
+    if code != 250 {
+        bail!("MAIL FROM rejected ({code}): {text}");
+    }
+
+    for rcpt in recipients {
+        send_smtp_cmd(&mut reader, &format!("RCPT TO:<{rcpt}>")).await?;
+        let (code, text) = read_smtp_reply(&mut reader).await?;
+        if code != 250 && code != 251 {
+            bail!("RCPT TO <{rcpt}> rejected ({code}): {text}");
+        }
+    }
+
+    send_smtp_cmd(&mut reader, "DATA").await?;
+    let (code, text) = read_smtp_reply(&mut reader).await?;
+    if code != 354 {
+        bail!("DATA rejected ({code}): {text}");
+    }
+
+    // RFC 5321 §4.5.2 dot-stuffing + end-of-data marker
+    let stuffed = dot_stuff_crlf(raw_rfc5322);
+    tokio::time::timeout(SMTP_IO_TIMEOUT, reader.get_mut().write_all(&stuffed))
+        .await
+        .context("SMTP DATA write timeout")?
+        .context("SMTP DATA write failed")?;
+    tokio::time::timeout(SMTP_IO_TIMEOUT, reader.get_mut().write_all(b"\r\n.\r\n"))
+        .await
+        .context("SMTP DATA end timeout")?
+        .context("SMTP DATA end failed")?;
+    tokio::time::timeout(SMTP_IO_TIMEOUT, reader.get_mut().flush())
+        .await
+        .context("SMTP DATA flush timeout")?
+        .context("SMTP DATA flush failed")?;
+
+    let (code, text) = read_smtp_reply(&mut reader).await?;
+    if code != 250 {
+        bail!("SMTP message rejected ({code}): {text}");
+    }
+
+    let _ = send_smtp_cmd(&mut reader, "QUIT").await;
+    let _ = read_smtp_reply(&mut reader).await;
+    Ok(())
+}
+
+async fn send_smtp_cmd<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    cmd: &str,
+) -> Result<()> {
+    let line = format!("{cmd}\r\n");
+    tokio::time::timeout(SMTP_IO_TIMEOUT, reader.get_mut().write_all(line.as_bytes()))
+        .await
+        .context("SMTP write timeout")?
+        .context("SMTP write failed")?;
+    tokio::time::timeout(SMTP_IO_TIMEOUT, reader.get_mut().flush())
+        .await
+        .context("SMTP flush timeout")?
+        .context("SMTP flush failed")?;
+    Ok(())
+}
+
+async fn read_smtp_reply<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+) -> Result<(u16, String)> {
+    let mut lines = Vec::new();
+    let mut code_out = None;
+    for _ in 0..64 {
+        let mut line = String::new();
+        let n = tokio::time::timeout(SMTP_IO_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .context("SMTP read timeout")?
+            .context("SMTP read failed")?;
+        if n == 0 {
+            bail!("SMTP server closed connection unexpectedly");
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.len() < 3 {
+            bail!("malformed SMTP reply: {trimmed:?}");
+        }
+        let code: u16 = trimmed[..3]
+            .parse()
+            .with_context(|| format!("non-numeric SMTP reply code: {trimmed:?}"))?;
+        code_out = Some(code);
+        lines.push(trimmed.to_string());
+        if trimmed.as_bytes().get(3) != Some(&b'-') {
+            break;
+        }
+    }
+    Ok((code_out.unwrap_or(0), lines.join(" | ")))
+}
+
+fn dot_stuff_crlf(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() + 32);
+    let mut at_line_start = true;
+    let mut i = 0;
+    while i < input.len() {
+        let b = input[i];
+        if b == b'\r' {
+            out.push(b'\r');
+            if i + 1 < input.len() && input[i + 1] == b'\n' {
+                out.push(b'\n');
+                i += 2;
+            } else {
+                out.push(b'\n');
+                i += 1;
+            }
+            at_line_start = true;
+            continue;
+        }
+        if b == b'\n' {
+            out.push(b'\r');
+            out.push(b'\n');
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        if at_line_start && b == b'.' {
+            out.push(b'.');
+        }
+        out.push(b);
+        at_line_start = false;
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{NewBirthday, NewEvent, NewMessage, NewSituation};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn parses_allowlist_and_rejects_header_injection() {
+        let list = parse_recipient_allowlist(
+            "familie@example.com, bad\r\nBcc:evil@example.com, <angle@example.com>, venn@example.org, FAMILIE@EXAMPLE.COM",
+        );
+        assert_eq!(list, vec!["familie@example.com", "venn@example.org"]);
+        assert!(!is_valid_email_addr("no-domain@localhost"));
+        assert!(!is_valid_email_addr("a b@example.com"));
+        assert!(is_valid_email_addr("first.last@online.no"));
+    }
+
+    #[test]
+    fn schedule_parsing_and_weekly_due_window() {
+        assert_eq!(parse_schedule("Sun 18:00").unwrap(), (Weekday::Sun, 18, 0));
+        assert_eq!(parse_schedule("Mandag 08:30").unwrap(), (Weekday::Mon, 8, 30));
+        assert!(parse_schedule("Invalid 12:00").is_err());
+        assert!(parse_schedule("Sun 25:00").is_err());
+
+        let cfg = DigestConfig {
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_user: "sender@example.com".into(),
+            smtp_pass: "secret".into(),
+            from_addr: "sender@example.com".into(),
+            recipients: vec!["familie@example.com".into()],
+            weekday: Weekday::Sun,
+            hour: 18,
+            minute: 0,
+        };
+        // 2027-01-03 is a Sunday (CET = UTC+1)
+        let sun_1759 = NaiveDate::from_ymd_opt(2027, 1, 3)
+            .unwrap()
+            .and_hms_opt(16, 59, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let sun_1800 = NaiveDate::from_ymd_opt(2027, 1, 3)
+            .unwrap()
+            .and_hms_opt(17, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let mon_1900 = NaiveDate::from_ymd_opt(2027, 1, 4)
+            .unwrap()
+            .and_hms_opt(18, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+
+        assert_eq!(due_week_key(&cfg, sun_1759, None), None);
+        let wk = due_week_key(&cfg, sun_1800, None).expect("due at Sunday 18:00 CET");
+        assert_eq!(wk, "2026-W53");
+        // Already sent this week -> None
+        assert_eq!(due_week_key(&cfg, sun_1800 + 600, Some(&wk)), None);
+        // Wrong weekday -> None
+        assert_eq!(due_week_key(&cfg, mon_1900, None), None);
+    }
+
+    #[test]
+    fn builds_digest_with_live_screenshot_only_when_online_and_fresh() {
+        let db = Database::open_in_memory().unwrap();
+        let now = NaiveDate::from_ymd_opt(2027, 1, 3)
+            .unwrap()
+            .and_hms_opt(17, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+
+        db.create_situation(
+            &NewSituation {
+                title: "Tur til Oslo".into(),
+                status_badge: "✓ Ordnet".into(),
+                reassurance: "Alt er klart.".into(),
+                expires_at: now + 86_400,
+                created_by: "Familie".into(),
+                priority: 0,
+            },
+            now,
+        )
+        .unwrap();
+        db.create_event(
+            &NewEvent {
+                title: "Legetime".into(),
+                starts_at: now + 7200,
+                ends_at: None,
+                notes: "Helsesenteret".into(),
+                created_by: "Familie".into(),
+            },
+            now,
+        )
+        .unwrap();
+        db.create_birthday(
+            &NewBirthday {
+                name: "Kari".into(),
+                month: 1,
+                day: 25,
+                birth_year: Some(1980),
+                notes: "".into(),
+                is_self: false,
+                created_by: "Familie".into(),
+            },
+            now,
+        )
+        .unwrap();
+        db.create_message_at(
+            &NewMessage {
+                kind: "family_note".into(),
+                sender: "Ola".into(),
+                subject: "Hei".into(),
+                summary: "Ringer i kveld".into(),
+                body: "Ringer i kveld".into(),
+                received_at: now,
+                approved: true,
+                external_id: None,
+            },
+            now,
+        )
+        .unwrap();
+
+        let snap = db.board_snapshot(now, vec![]).unwrap();
+        let bdays = db.list_all_birthdays().unwrap();
+        let tel = db.get_telemetry().unwrap();
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+
+        // Online + fresh screenshot -> attaches JPEG
+        let online_mail = build_digest_email(
+            "sender@example.com",
+            &["familie@example.com".into()],
+            now,
+            &snap,
+            &bdays,
+            &tel,
+            true,
+            Some((now - 10, fake_jpeg.clone())),
+        );
+        assert!(online_mail.screenshot_attached);
+        let raw_str = String::from_utf8(online_mail.raw_rfc5322).unwrap();
+        assert!(raw_str.contains("Content-Type: image/jpeg; name=\"dadboard-skjermbilde.jpg\""));
+        assert!(raw_str.contains("Content-ID: <dadboard-screen@dadboard>"));
+
+        // Offline -> never attaches stale JPEG
+        let offline_mail = build_digest_email(
+            "sender@example.com",
+            &["familie@example.com".into()],
+            now,
+            &snap,
+            &bdays,
+            &tel,
+            false,
+            Some((now - 10, fake_jpeg)),
+        );
+        assert!(!offline_mail.screenshot_attached);
+        let offline_str = String::from_utf8(offline_mail.raw_rfc5322).unwrap();
+        assert!(!offline_str.contains("image/jpeg"));
+    }
+
+    #[tokio::test]
+    async fn smtp_session_authenticates_dot_stuffs_and_delivers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            reader
+                .get_mut()
+                .write_all(b"220 mock.smtp ESMTP ready\r\n")
+                .await
+                .unwrap();
+
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("EHLO "));
+            reader
+                .get_mut()
+                .write_all(b"250-mock.smtp\r\n250 AUTH PLAIN\r\n")
+                .await
+                .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                line.trim(),
+                format!("AUTH PLAIN {}", B64.encode(b"\0user@example.com\0app-pass"))
+            );
+            reader
+                .get_mut()
+                .write_all(b"235 2.7.0 Accepted\r\n")
+                .await
+                .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "MAIL FROM:<user@example.com>");
+            reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "RCPT TO:<familie@example.com>");
+            reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "DATA");
+            reader
+                .get_mut()
+                .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                .await
+                .unwrap();
+
+            let mut data = String::new();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                if line == ".\r\n" {
+                    break;
+                }
+                data.push_str(&line);
+            }
+            // Leading dot line must have been dot-stuffed
+            assert!(data.contains("..leading-dot-line\r\n"));
+            reader
+                .get_mut()
+                .write_all(b"250 2.0.0 Queued\r\n")
+                .await
+                .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "QUIT");
+            reader.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        smtp_session(
+            client,
+            "user@example.com",
+            "app-pass",
+            "user@example.com",
+            &["familie@example.com".to_string()],
+            b"Subject: Test\r\n\r\nHello\r\n.leading-dot-line\r\nDone",
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
+}

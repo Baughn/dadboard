@@ -127,6 +127,10 @@
         <span id="imap-status" class="pill">Gmail IMAP: sjekker…</span>
         <button class="secondary" style="margin-top:0" onclick="pollImapNow()">Sjekk Gmail nå</button>
       </div>
+      <div class="row" style="margin-bottom: 10px;" id="digest-row">
+        <span id="digest-status" class="pill">Ukentlig e-post: ikke aktiv</span>
+        <button id="digest-btn" class="secondary" style="margin-top:0;display:none" onclick="sendDigestNow()">Send ukeoversikt nå</button>
+      </div>
       <div id="messages-list"></div>
       <form onsubmit="addNote(event)">
         <label>Avsender<input name="sender" placeholder="Svein" required /></label>
@@ -208,6 +212,19 @@
       const imapEl = document.getElementById("imap-status");
       imapEl.textContent = data.imap_configured ? "Gmail IMAP: Aktiv" : "Gmail IMAP: Ikke konfigurert";
       imapEl.className = "pill " + (data.imap_configured ? "ok" : "warn");
+
+      const digestEl = document.getElementById("digest-status");
+      const digestBtn = document.getElementById("digest-btn");
+      if (data.digest_configured) {
+        const last = data.digest_state && data.digest_state.last_sent_at ? " · sist " + fmtTime(data.digest_state.last_sent_at) : "";
+        digestEl.textContent = "Ukentlig e-post: " + (data.digest_schedule || "Aktiv") + last;
+        digestEl.className = "pill " + (data.digest_state && data.digest_state.last_error ? "warn" : "ok");
+        digestBtn.style.display = "inline-block";
+      } else {
+        digestEl.textContent = "Ukentlig e-post: Ikke konfigurert";
+        digestEl.className = "pill";
+        digestBtn.style.display = "none";
+      }
 
       messagesById = new Map();
       document.getElementById("messages-list").innerHTML = data.all_messages.map(m => {
@@ -396,6 +413,17 @@
       const res = await fetch("/api/family/imap/poll", { method: "POST" });
       if (!res.ok) {
         alert("IMAP: " + await res.text());
+      }
+      load(); loadDiag();
+    }
+
+    async function sendDigestNow() {
+      if (!confirm("Sende ukentlig Dadboard-oversikt på e-post nå?")) return;
+      const res = await fetch("/api/family/digest/send", { method: "POST" });
+      if (!res.ok) {
+        alert("E-post feilet: " + await res.text());
+      } else {
+        alert("Ukentlig oversikt sendt!");
       }
       load(); loadDiag();
     }

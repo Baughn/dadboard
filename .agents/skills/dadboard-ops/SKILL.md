@@ -77,9 +77,10 @@ python3 "$CTL" screenshot --sync /path/to/dadboard.jpg
 python3 "$CTL" search-mail --query "polarkraft" --since 2026-07-01 --limit 10
 python3 "$CTL" search-mail --from "example.com" --full --limit 5
 
-# Tablet chat
+# Tablet chat & weekly digest
 python3 "$CTL" chat list
 python3 "$CTL" chat reply "Svar på rolig norsk."
+python3 "$CTL" send-digest
 ```
 
 ## Current Board Ordering & Home-Screen Limits

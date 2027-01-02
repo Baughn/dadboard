@@ -2,6 +2,7 @@ pub mod alerts;
 pub mod bundle;
 pub mod db;
 pub mod diag;
+pub mod digest;
 pub mod http;
 pub mod imap;
 pub mod sms;

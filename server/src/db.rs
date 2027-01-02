@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -176,6 +176,13 @@ pub struct TabletTelemetry {
     pub last_screenshot_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DigestState {
+    pub last_sent_week: Option<String>,
+    pub last_sent_at: Option<i64>,
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredBundle {
     pub manifest_seq: u64,
@@ -317,7 +324,15 @@ impl Database {
                 created_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS digest_state (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                last_sent_week TEXT,
+                last_sent_at INTEGER,
+                last_error TEXT
+            );
+
             INSERT OR IGNORE INTO tablet_telemetry (id) VALUES (1);
+            INSERT OR IGNORE INTO digest_state (id) VALUES (1);
             "#,
         )?;
 
@@ -1264,6 +1279,44 @@ impl Database {
         })
     }
 
+    pub fn get_digest_state(&self) -> Result<DigestState> {
+        let conn = self.conn.lock().unwrap();
+        let st = conn.query_row(
+            "SELECT last_sent_week, last_sent_at, last_error FROM digest_state WHERE id = 1",
+            [],
+            |r| {
+                Ok(DigestState {
+                    last_sent_week: r.get(0)?,
+                    last_sent_at: r.get(1)?,
+                    last_error: r.get(2)?,
+                })
+            },
+        )?;
+        Ok(st)
+    }
+
+    pub fn record_digest_sent(&self, now: i64, week_key: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE digest_state SET
+                last_sent_week = COALESCE(?1, last_sent_week),
+                last_sent_at = ?2,
+                last_error = NULL
+             WHERE id = 1",
+            params![week_key, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_digest_error(&self, err: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE digest_state SET last_error = ?1 WHERE id = 1",
+            params![err],
+        )?;
+        Ok(())
+    }
+
     pub fn get_telemetry(&self) -> Result<TabletTelemetry> {
         let conn = self.conn.lock().unwrap();
         let row = conn.query_row(
@@ -1427,9 +1480,13 @@ pub fn oslo_offset_secs(utc_ts: i64) -> i64 {
     }
 }
 
-pub fn oslo_date(utc_ts: i64) -> Option<NaiveDate> {
+pub fn oslo_datetime(utc_ts: i64) -> Option<NaiveDateTime> {
     let offset = oslo_offset_secs(utc_ts);
-    chrono::DateTime::<Utc>::from_timestamp(utc_ts + offset, 0).map(|dt| dt.date_naive())
+    chrono::DateTime::<Utc>::from_timestamp(utc_ts + offset, 0).map(|dt| dt.naive_utc())
+}
+
+pub fn oslo_date(utc_ts: i64) -> Option<NaiveDate> {
+    oslo_datetime(utc_ts).map(|dt| dt.date())
 }
 
 /// Returns `(occurrence_date, occurrence_year)` if the birthday falls within

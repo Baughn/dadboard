@@ -288,6 +288,11 @@ def cmd_search_mail(args):
             print(f"      {(e.get('snippet') or '')[:220]}")
 
 
+def cmd_send_digest(_args):
+    _, res, _ = api_request("POST", "/api/family/digest/send", timeout=35)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
 def cmd_chat(args):
     if args.chat_cmd == "list":
         _, data, _ = api_request("GET", "/api/family/chat", timeout=10)
@@ -390,6 +395,9 @@ def main():
     sp.add_argument("--full", action="store_true")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_search_mail)
+
+    sp = sub.add_parser("send-digest", help="Send the weekly Dadboard digest email now to allowlisted recipients")
+    sp.set_defaults(func=cmd_send_digest)
 
     sp = sub.add_parser("chat", help="Read or reply to tablet chat")
     chat_sub = sp.add_subparsers(dest="chat_cmd", required=True)

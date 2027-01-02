@@ -17,10 +17,11 @@ use tokio::sync::{Mutex, broadcast};
 
 use crate::alerts::{AlertEngine, AlertSink};
 use crate::db::{
-    AllowedSender, Birthday, ChatMessage, Database, FamilyContact, NewBirthday, NewEvent,
-    NewMessage, NewSituation, ScheduleEvent,
+    AllowedSender, Birthday, ChatMessage, Database, DigestState, FamilyContact, NewBirthday,
+    NewEvent, NewMessage, NewSituation, ScheduleEvent,
 };
 use crate::diag::{DiagEntry, DiagLog};
+use crate::digest::{DigestConfig, DigestSendReport, send_weekly_digest_now};
 use crate::imap::{
     ImapConfig, ImapSearchRequest, ImapSearchResponse, poll_imap_once, search_imap_emails,
 };
@@ -85,6 +86,7 @@ pub struct AppState {
     pub tunnel: Arc<TunnelHub>,
     pub diag: Arc<DiagLog>,
     pub imap: Option<ImapConfig>,
+    pub digest: Option<DigestConfig>,
     pub trigger_dir: Option<PathBuf>,
     pub apk_dir: PathBuf,
     pub alerts: Arc<Mutex<AlertEngine>>,
@@ -150,6 +152,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/family/allowed-senders/{id}", delete(family_delete_allowed_sender))
         .route("/api/family/imap/poll", post(family_poll_imap_now))
         .route("/api/family/imap/search", post(family_search_imap))
+        .route("/api/family/digest/send", post(family_send_digest_now))
         .route("/api/family/screenshot", get(family_get_screenshot))
         .route("/api/family/tablet/command", post(family_tablet_command))
         .route("/api/family/tv/tune/{channel}", post(family_tv_tune))
@@ -763,6 +766,9 @@ struct FamilyOverview {
     allowed_senders: Vec<AllowedSender>,
     imap_configured: bool,
     sms_configured: bool,
+    digest_configured: bool,
+    digest_schedule: Option<String>,
+    digest_state: DigestState,
     telemetry: crate::db::TabletTelemetry,
     tv_status: crate::tv::TvStatus,
 }
@@ -797,6 +803,10 @@ async fn family_overview(State(state): State<Arc<AppState>>) -> Result<Json<Fami
         .db
         .get_telemetry()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let digest_state = state
+        .db
+        .get_digest_state()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let tv_status = state.tv.status().await;
 
     Ok(Json(FamilyOverview {
@@ -808,6 +818,9 @@ async fn family_overview(State(state): State<Arc<AppState>>) -> Result<Json<Fami
         allowed_senders,
         imap_configured: state.imap.is_some(),
         sms_configured: state.sms_token.is_some(),
+        digest_configured: state.digest.is_some(),
+        digest_schedule: state.digest.as_ref().map(|d| d.schedule_label()),
+        digest_state,
         telemetry,
         tv_status,
     }))
@@ -972,6 +985,45 @@ async fn family_delete_birthday(
     } else {
         Err(StatusCode::NOT_FOUND)
     }
+}
+
+async fn family_send_digest_now(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<DigestSendReport>, (StatusCode, String)> {
+    let Some(cfg) = &state.digest else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Weekly email digest is not configured (set DADBOARD_DIGEST_TO and SMTP/IMAP credentials)"
+                .to_string(),
+        ));
+    };
+    let online = state.tunnel.is_tablet_connected();
+    if online {
+        state.notify_tablet(ServerToTabletMsg::RequestScreenshot);
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+    let now = Utc::now().timestamp();
+    let report = send_weekly_digest_now(
+        cfg,
+        &state.db,
+        &state.family_contacts,
+        online,
+        now,
+        None,
+    )
+    .await
+    .map_err(|e| {
+        state.diag.push("digest", format!("manual send FAILED: {e}"));
+        (StatusCode::BAD_GATEWAY, format!("Digest send failed: {e}"))
+    })?;
+    state.diag.push(
+        "digest",
+        format!(
+            "manual send ok: recipients={}, screenshot={}",
+            report.recipient_count, report.screenshot_attached
+        ),
+    );
+    Ok(Json(report))
 }
 
 async fn family_create_message(
@@ -1283,6 +1335,7 @@ mod tests {
             tunnel,
             diag: Arc::new(DiagLog::new()),
             imap: None,
+            digest: None,
             trigger_dir: None,
             apk_dir: PathBuf::from("/nonexistent-dadboard-apk-test-dir"),
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
@@ -1498,6 +1551,7 @@ mod tests {
             tunnel,
             diag: Arc::new(DiagLog::new()),
             imap: None,
+            digest: None,
             trigger_dir: Some(tmp_dir.clone()),
             apk_dir: PathBuf::from("/nonexistent-dadboard-apk-test-dir"),
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
@@ -1612,6 +1666,7 @@ mod tests {
             tunnel,
             diag: Arc::new(DiagLog::new()),
             imap: None,
+            digest: None,
             trigger_dir: None,
             apk_dir: tmp_dir.clone(),
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
@@ -1721,6 +1776,7 @@ mod tests {
             tunnel,
             diag: Arc::new(DiagLog::new()),
             imap: None,
+            digest: None,
             trigger_dir: Some(tmp_dir.clone()),
             apk_dir: PathBuf::from("/nonexistent-dadboard-apk-test-dir"),
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
@@ -1869,6 +1925,7 @@ mod tests {
             tunnel,
             diag: Arc::new(DiagLog::new()),
             imap: None,
+            digest: None,
             trigger_dir: None,
             apk_dir: PathBuf::from("/nonexistent-dadboard-apk-test-dir"),
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
@@ -1906,6 +1963,7 @@ mod tests {
             tunnel,
             diag: Arc::new(DiagLog::new()),
             imap: None,
+            digest: None,
             trigger_dir: None,
             apk_dir: PathBuf::from("/nonexistent-dadboard-apk-test-dir"),
             alerts: Arc::new(Mutex::new(AlertEngine::new())),
@@ -1993,6 +2051,7 @@ mod tests {
         assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
 
         let del_again = app
+            .clone()
             .oneshot(
                 Request::delete(format!("/api/family/birthdays/{}", created.id))
                     .body(Body::empty())
@@ -2001,5 +2060,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
+
+        // Digest endpoint fails closed when unconfigured
+        let digest_resp = app
+            .oneshot(Request::post("/api/family/digest/send").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(digest_resp.status(), StatusCode::BAD_REQUEST);
     }
 }
