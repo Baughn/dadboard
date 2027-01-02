@@ -68,6 +68,8 @@ pub struct Birthday {
     pub day: u32,
     pub birth_year: Option<i32>,
     pub notes: String,
+    #[serde(default)]
+    pub is_self: bool,
     pub created_by: String,
     pub created_at: i64,
 }
@@ -81,6 +83,8 @@ pub struct NewBirthday {
     pub birth_year: Option<i32>,
     #[serde(default)]
     pub notes: String,
+    #[serde(default)]
+    pub is_self: bool,
     pub created_by: String,
 }
 
@@ -236,6 +240,7 @@ impl Database {
                 day INTEGER NOT NULL CHECK(day BETWEEN 1 AND 31),
                 birth_year INTEGER,
                 notes TEXT NOT NULL DEFAULT '',
+                is_self INTEGER NOT NULL DEFAULT 0,
                 created_by TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
@@ -331,6 +336,17 @@ impl Database {
         }
         if !msg_cols.iter().any(|col| col == "approved_at") {
             conn.execute("ALTER TABLE messages ADD COLUMN approved_at INTEGER", [])?;
+        }
+        let bday_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(birthdays)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !bday_cols.iter().any(|col| col == "is_self") {
+            conn.execute(
+                "ALTER TABLE birthdays ADD COLUMN is_self INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
         let messages_ddl: Option<String> = conn
             .query_row(
@@ -565,14 +581,15 @@ impl Database {
         let created_by = input.created_by.trim();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO birthdays (name, month, day, birth_year, notes, created_by, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO birthdays (name, month, day, birth_year, notes, is_self, created_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 name,
                 input.month,
                 input.day,
                 input.birth_year,
                 notes,
+                if input.is_self { 1i64 } else { 0i64 },
                 created_by,
                 now
             ],
@@ -585,6 +602,7 @@ impl Database {
             day: input.day,
             birth_year: input.birth_year,
             notes: notes.to_string(),
+            is_self: input.is_self,
             created_by: created_by.to_string(),
             created_at: now,
         })
@@ -599,7 +617,7 @@ impl Database {
     pub fn list_all_birthdays(&self) -> Result<Vec<Birthday>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, month, day, birth_year, notes, created_by, created_at
+            "SELECT id, name, month, day, birth_year, notes, is_self, created_by, created_at
              FROM birthdays ORDER BY month ASC, day ASC, name ASC, id ASC",
         )?;
         let rows = stmt
@@ -611,8 +629,9 @@ impl Database {
                     day: r.get(3)?,
                     birth_year: r.get(4)?,
                     notes: r.get(5)?,
-                    created_by: r.get(6)?,
-                    created_at: r.get(7)?,
+                    is_self: r.get::<_, i64>(6)? != 0,
+                    created_by: r.get(7)?,
+                    created_at: r.get(8)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1040,7 +1059,7 @@ impl Database {
         // (visible from 14 days ahead through 23:59 on the birthday; hidden starting 00:00 the day after).
         if let Some(today_oslo) = oslo_date(now) {
             let mut bday_stmt = conn.prepare(
-                "SELECT id, name, month, day, birth_year, notes, created_by, created_at
+                "SELECT id, name, month, day, birth_year, notes, is_self, created_by, created_at
                  FROM birthdays ORDER BY month ASC, day ASC, name ASC, id ASC",
             )?;
             let bdays = bday_stmt
@@ -1052,19 +1071,32 @@ impl Database {
                         day: r.get(3)?,
                         birth_year: r.get(4)?,
                         notes: r.get(5)?,
-                        created_by: r.get(6)?,
-                        created_at: r.get(7)?,
+                        is_self: r.get::<_, i64>(6)? != 0,
+                        created_by: r.get(7)?,
+                        created_at: r.get(8)?,
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
 
             for b in bdays {
-                if let Some((occ_date, occ_year)) = upcoming_birthday_occurrence(b.month, b.day, today_oslo) {
-                    let title = match b.birth_year {
-                        Some(by) if occ_year > by => {
-                            format!("🎂 {} fyller {} år", b.name, occ_year - by)
+                let max_lead_days = if b.is_self { 0 } else { 14 };
+                if let Some((occ_date, occ_year)) =
+                    upcoming_birthday_occurrence(b.month, b.day, today_oslo, max_lead_days)
+                {
+                    let title = if b.is_self {
+                        match b.birth_year {
+                            Some(by) if occ_year > by => {
+                                format!("🎉 Gratulerer med {}-årsdagen!", occ_year - by)
+                            }
+                            _ => "🎉 Gratulerer med dagen!".to_string(),
                         }
-                        _ => format!("🎂 {} har bursdag", b.name),
+                    } else {
+                        match b.birth_year {
+                            Some(by) if occ_year > by => {
+                                format!("🎂 {} fyller {} år", b.name, occ_year - by)
+                            }
+                            _ => format!("🎂 {} har bursdag", b.name),
+                        }
                     };
                     let starts_at = occ_date
                         .and_hms_opt(12, 0, 0)
@@ -1400,13 +1432,15 @@ pub fn oslo_date(utc_ts: i64) -> Option<NaiveDate> {
     chrono::DateTime::<Utc>::from_timestamp(utc_ts + offset, 0).map(|dt| dt.date_naive())
 }
 
-/// Returns `(occurrence_date, occurrence_year)` if the birthday falls within `0..=14`
-/// calendar days of `today_oslo` (14 days upfront through the end of the birthday;
-/// hidden starting 00:00 the day after). Handles Dec->Jan rollover and Feb 29 in non-leap years.
+/// Returns `(occurrence_date, occurrence_year)` if the birthday falls within
+/// `0..=max_lead_days` calendar days of `today_oslo` (14 days upfront for family/friends,
+/// 0 days for Dad's own birthday; always hidden starting 00:00 the day after).
+/// Handles Dec->Jan rollover and Feb 29 in non-leap years.
 pub fn upcoming_birthday_occurrence(
     month: u32,
     day: u32,
     today_oslo: NaiveDate,
+    max_lead_days: i64,
 ) -> Option<(NaiveDate, i32)> {
     for year in [today_oslo.year(), today_oslo.year() + 1] {
         let occ = if month == 2 && day == 29 {
@@ -1416,7 +1450,7 @@ pub fn upcoming_birthday_occurrence(
         };
         if let Some(occ_date) = occ {
             let diff = (occ_date - today_oslo).num_days();
-            if (0..=14).contains(&diff) {
+            if (0..=max_lead_days).contains(&diff) {
                 return Some((occ_date, year));
             }
         }
@@ -1860,6 +1894,7 @@ mod tests {
                     day: 1,
                     birth_year: None,
                     notes: "".into(),
+                    is_self: false,
                     created_by: "tester".into(),
                 },
                 1_798_000_000
@@ -1874,6 +1909,7 @@ mod tests {
                     day: 30,
                     birth_year: None,
                     notes: "".into(),
+                    is_self: false,
                     created_by: "tester".into(),
                 },
                 1_798_000_000
@@ -1888,6 +1924,7 @@ mod tests {
                     day: 31,
                     birth_year: None,
                     notes: "".into(),
+                    is_self: false,
                     created_by: "tester".into(),
                 },
                 1_798_000_000
@@ -1902,6 +1939,7 @@ mod tests {
                     day: 10,
                     birth_year: Some(1800),
                     notes: "".into(),
+                    is_self: false,
                     created_by: "tester".into(),
                 },
                 1_798_000_000
@@ -1917,6 +1955,7 @@ mod tests {
                     day: 26,
                     birth_year: None,
                     notes: "Søster".into(),
+                    is_self: false,
                     created_by: "tester".into(),
                 },
                 1_798_000_000,
@@ -1930,6 +1969,7 @@ mod tests {
                     day: 5,
                     birth_year: Some(1977),
                     notes: "".into(),
+                    is_self: false,
                     created_by: "tester".into(),
                 },
                 1_798_000_000,
@@ -1943,6 +1983,7 @@ mod tests {
                     day: 29,
                     birth_year: Some(2000),
                     notes: "".into(),
+                    is_self: false,
                     created_by: "tester".into(),
                 },
                 1_798_000_000,
@@ -2022,6 +2063,7 @@ mod tests {
                     day: 20,
                     birth_year: None,
                     notes: "".into(),
+                    is_self: false,
                     created_by: "tester".into(),
                 },
                 1_798_000_000,
@@ -2038,5 +2080,82 @@ mod tests {
 
         assert!(db.delete_birthday(b_summer.id).unwrap());
         assert!(!db.delete_birthday(b_summer.id).unwrap());
+    }
+
+    #[test]
+    fn self_birthday_shows_congrats_only_on_the_day_and_migrates_legacy_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Legacy table without is_self column
+        conn.execute_batch(
+            r#"
+            CREATE TABLE birthdays (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                month INTEGER NOT NULL CHECK(month BETWEEN 1 AND 12),
+                day INTEGER NOT NULL CHECK(day BETWEEN 1 AND 31),
+                birth_year INTEGER,
+                notes TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO birthdays (name, month, day, birth_year, notes, created_by, created_at)
+            VALUES ('Venn', 6, 10, NULL, '', 'tester', 1798000000);
+            "#,
+        )
+        .unwrap();
+        let db = Database::init(conn).unwrap();
+        let existing = db.list_all_birthdays().unwrap();
+        assert_eq!(existing.len(), 1);
+        assert!(!existing[0].is_self);
+
+        let b_self = db
+            .create_birthday(
+                &NewBirthday {
+                    name: "Pappa".into(),
+                    month: 4,
+                    day: 12,
+                    birth_year: Some(1945),
+                    notes: "Håper du får en kjempefin dag!".into(),
+                    is_self: true,
+                    created_by: "tester".into(),
+                },
+                1_798_000_000,
+            )
+            .unwrap();
+        assert!(b_self.is_self);
+
+        let oslo_ts = |y: i32, m: u32, d: u32, h: u32, min: u32, offset_h: i64| -> i64 {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(h, min, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                - offset_h * 3600
+        };
+
+        // Day before (April 11 23:59 CEST) -> hidden
+        let before = db
+            .board_snapshot(oslo_ts(2027, 4, 11, 23, 59, 2), vec![])
+            .unwrap();
+        assert!(before.events.iter().all(|e| e.id != -b_self.id));
+
+        // On the day itself (April 12 00:00 and 23:59 CEST) -> warm congrats with age
+        for (h, min) in [(0, 0), (23, 59)] {
+            let on_day = db
+                .board_snapshot(oslo_ts(2027, 4, 12, h, min, 2), vec![])
+                .unwrap();
+            let ev = on_day.events.iter().find(|e| e.id == -b_self.id).unwrap();
+            assert_eq!(ev.title, "🎉 Gratulerer med 82-årsdagen!");
+            assert_eq!(ev.notes, "Håper du får en kjempefin dag!");
+            assert_eq!(ev.kind.as_deref(), Some("birthday"));
+            assert!(ev.all_day);
+        }
+
+        // Day after (April 13 00:00 CEST) -> hidden again
+        let after = db
+            .board_snapshot(oslo_ts(2027, 4, 13, 0, 0, 2), vec![])
+            .unwrap();
+        assert!(after.events.iter().all(|e| e.id != -b_self.id));
     }
 }

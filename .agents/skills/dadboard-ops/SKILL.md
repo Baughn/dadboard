@@ -54,9 +54,9 @@ python3 "$CTL" add-event \
   --notes "Sted og detaljer" \
   --by Familie
 
-# Recurring birthdays (shown in I dag & Uken 14 days upfront through the birthday)
+# Recurring birthdays (shown in I dag & Uken 14 days upfront; --self shows congrats on day itself only)
 python3 "$CTL" birthdays
-python3 "$CTL" add-birthday --name "Ola Nordmann" --month 3 --day 15 [--year 1980] [--notes "Venn"] --by Familie
+python3 "$CTL" add-birthday --name "Ola Nordmann" --month 3 --day 15 [--year 1980] [--notes "Venn"] [--self] --by Familie
 
 python3 "$CTL" add-message \
   --sender "Familie" \

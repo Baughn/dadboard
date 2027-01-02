@@ -121,8 +121,9 @@ def cmd_overview(args):
         print(f"\nSaved Birthdays ({len(bdays)}):")
         for b in bdays:
             yr = f" (b. {b['birth_year']})" if b.get("birth_year") else ""
+            tag = " [SELF]" if b.get("is_self") else ""
             note = f" — {b['notes']}" if b.get("notes") else ""
-            print(f"  #{b['id']} {b['day']:02d}.{b['month']:02d} {b['name']}{yr}{note}")
+            print(f"  #{b['id']} {b['day']:02d}.{b['month']:02d} {b['name']}{yr}{tag}{note}")
 
     msgs = board.get("messages", [])
     print(f"\nApproved Wall Messages ({len(msgs)}):")
@@ -177,8 +178,9 @@ def cmd_birthdays(args):
     print(f"Saved Birthdays ({len(data)}):")
     for b in data:
         yr = f" (b. {b['birth_year']})" if b.get("birth_year") else ""
+        tag = " [SELF]" if b.get("is_self") else ""
         note = f" — {b['notes']}" if b.get("notes") else ""
-        print(f"  #{b['id']} {b['day']:02d}.{b['month']:02d} {b['name']}{yr}{note}")
+        print(f"  #{b['id']} {b['day']:02d}.{b['month']:02d} {b['name']}{yr}{tag}{note}")
 
 
 def cmd_add_birthday(args):
@@ -188,6 +190,7 @@ def cmd_add_birthday(args):
         "day": args.day,
         "birth_year": args.year,
         "notes": args.notes or "",
+        "is_self": bool(args.is_self),
     }
     headers = {"Remote-User": args.by} if args.by else {}
     _, res, _ = api_request("POST", "/api/family/birthdays", payload=payload, headers=headers)
@@ -340,6 +343,7 @@ def main():
     sp.add_argument("--day", type=int, required=True)
     sp.add_argument("--year", type=int, help="Optional birth year (shows turning age)")
     sp.add_argument("--notes", default="")
+    sp.add_argument("--self", dest="is_self", action="store_true", help="Dad's own birthday (congrats on day itself only)")
     sp.add_argument("--by", default="Familie")
     sp.set_defaults(func=cmd_add_birthday)
 

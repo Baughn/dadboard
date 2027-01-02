@@ -116,6 +116,7 @@
         </div>
         <label>Fødselsår (valgfritt — viser alder)<input name="birth_year" type="number" min="1900" max="2100" placeholder="1975" /></label>
         <label>Notat (valgfritt)<input name="notes" placeholder="Barnebarn / venn" /></label>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:8px;"><input name="is_self" type="checkbox" style="width:auto;margin:0;" /> Pappas egen bursdag (vis gratulasjon kun på selve dagen)</label>
         <button type="submit">Legg til bursdag</button>
       </form>
     </section>
@@ -198,7 +199,7 @@
       const MONTHS_NO = ["", "jan", "feb", "mar", "apr", "mai", "jun", "jul", "aug", "sep", "okt", "nov", "des"];
       document.getElementById("birthdays-list").innerHTML = (data.all_birthdays || []).map(b => `
         <div class="item">
-          <strong>🎂 ${escapeHtml(b.name)}</strong> — ${Number(b.day)}. ${MONTHS_NO[Number(b.month)] || Number(b.month)}${b.birth_year ? " (f. " + Number(b.birth_year) + ")" : ""}
+          <strong>${b.is_self ? "🎉" : "🎂"} ${escapeHtml(b.name)}</strong> — ${Number(b.day)}. ${MONTHS_NO[Number(b.month)] || Number(b.month)}${b.birth_year ? " (f. " + Number(b.birth_year) + ")" : ""}${b.is_self ? ' <span class="pill ok">Pappas dag</span>' : ""}
           ${b.notes ? `<div class="meta">${escapeHtml(b.notes)}</div>` : ""}
           <button class="secondary" onclick="delBirthday(${Number(b.id)})">Slett</button>
         </div>
@@ -309,7 +310,8 @@
           day: Number(f.day.value),
           month: Number(f.month.value),
           birth_year: yearRaw ? Number(yearRaw) : null,
-          notes: f.notes.value || ""
+          notes: f.notes.value || "",
+          is_self: Boolean(f.is_self && f.is_self.checked)
         })
       });
       if (!res.ok) {
@@ -321,6 +323,7 @@
     }
 
     async function delBirthday(id) {
+      if (!confirm("Slette denne bursdagen fra listen?")) return;
       await fetch("/api/family/birthdays/" + id, { method: "DELETE" });
       load();
     }

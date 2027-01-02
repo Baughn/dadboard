@@ -919,6 +919,8 @@ struct CreateBirthdayReq {
     birth_year: Option<i32>,
     #[serde(default)]
     notes: String,
+    #[serde(default)]
+    is_self: bool,
 }
 
 async fn family_list_birthdays(
@@ -946,6 +948,7 @@ async fn family_create_birthday(
                 day: req.day,
                 birth_year: req.birth_year,
                 notes: req.notes,
+                is_self: req.is_self,
                 created_by: family_user(&headers),
             },
             now,
@@ -1922,7 +1925,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header("Remote-User", "Familie")
                     .body(Body::from(
-                        r#"{"name":"Ola Nordmann","month":3,"day":15,"birth_year":1980,"notes":"Venn"}"#,
+                        r#"{"name":"Ola Nordmann","month":3,"day":15,"birth_year":1980,"notes":"Venn","is_self":true}"#,
                     ))
                     .unwrap(),
             )
@@ -1937,6 +1940,7 @@ mod tests {
         assert_eq!(created.month, 3);
         assert_eq!(created.day, 15);
         assert_eq!(created.birth_year, Some(1980));
+        assert!(created.is_self);
 
         // Invalid date returns 400
         let bad_resp = app
