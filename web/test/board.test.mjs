@@ -522,6 +522,45 @@ test("urgent situations render calm amber badge-warn and expand buttons show hid
   assert.match(elements.get("zone-situations").innerHTML, /badge-ok/);
   assert.equal(elements.get("btn-expand-situations").textContent, "Åpne");
   assert.equal(elements.get("btn-expand-messages").textContent, "Åpne");
+
+  // Acked (seen) items must NOT be counted on Åpne buttons:
+  // - 2 situations: #1 seen, #2 unseen -> hidden unseen exists -> "Åpne (1)"
+  // - 3 messages: #1 unseen, #2 seen, #3 unseen -> 2 unseen total -> "Åpne (2)"
+  const board3 = {
+    ...board,
+    content_hash: "33334444555566667777888899990000",
+    situations: [
+      { ...board.situations[0], acked_at: 1798632100 },
+      { ...board.situations[1], acked_at: null }
+    ],
+    messages: [
+      { id: 1, sender: "A", summary: "1", acked_at: null },
+      { id: 2, sender: "B", summary: "2", acked_at: 1798632100 },
+      { id: 3, sender: "C", summary: "3", acked_at: null }
+    ]
+  };
+  assert.equal(ctx.DadboardApp.receiveBoardJson(JSON.stringify(board3)), true);
+  assert.equal(elements.get("btn-expand-situations").textContent, "Åpne (1)");
+  assert.equal(elements.get("btn-expand-messages").textContent, "Åpne (2)");
+
+  // When all hidden items are already seen, Åpne drops the count even with many old messages
+  const board4 = {
+    ...board,
+    content_hash: "44445555666677778888999900001111",
+    situations: [
+      { ...board.situations[0], acked_at: null },
+      { ...board.situations[1], acked_at: 1798632200 }
+    ],
+    messages: [
+      { id: 1, sender: "A", summary: "1", acked_at: null },
+      { id: 2, sender: "B", summary: "2", acked_at: 1798632100 },
+      { id: 3, sender: "C", summary: "3", acked_at: 1798632200 },
+      { id: 4, sender: "D", summary: "4", acked_at: 1798632200 }
+    ]
+  };
+  assert.equal(ctx.DadboardApp.receiveBoardJson(JSON.stringify(board4)), true);
+  assert.equal(elements.get("btn-expand-situations").textContent, "Åpne");
+  assert.equal(elements.get("btn-expand-messages").textContent, "Åpne");
 });
 
 test("all-day birthdays format without clock times and render festive border + today badge", () => {

@@ -972,13 +972,17 @@
     if (!state.focusZone) {
       overviewEl.classList.remove("hidden");
       focusEl.classList.add("hidden");
-      var sitCount = (state.board.situations || []).length;
-      var msgCount = (state.board.messages || []).length;
+      var sits = state.board.situations || [];
+      var msgs = state.board.messages || [];
       var evCount = (state.board.events || []).length;
+      var unseenSits = sits.filter(function (s) { return !s.acked_at; }).length;
+      var hiddenUnseenSits = sits.slice(1).filter(function (s) { return !s.acked_at; }).length;
+      var unseenMsgs = msgs.filter(function (m) { return !m.acked_at; }).length;
+      var hiddenUnseenMsgs = msgs.slice(2).filter(function (m) { return !m.acked_at; }).length;
       var expSit = document.getElementById("btn-expand-situations");
-      if (expSit) expSit.textContent = sitCount > 1 ? ("Åpne (" + sitCount + ")") : "Åpne";
+      if (expSit) expSit.textContent = hiddenUnseenSits > 0 ? ("Åpne (" + unseenSits + ")") : "Åpne";
       var expMsg = document.getElementById("btn-expand-messages");
-      if (expMsg) expMsg.textContent = msgCount > 2 ? ("Åpne (" + msgCount + ")") : "Åpne";
+      if (expMsg) expMsg.textContent = hiddenUnseenMsgs > 0 ? ("Åpne (" + unseenMsgs + ")") : "Åpne";
       var expEv = document.getElementById("btn-expand-schedule");
       if (expEv) expEv.textContent = evCount > 3 ? ("Åpne (" + evCount + ")") : "Åpne";
       var ok1 = renderBoundary("zone-situations", function () { return renderSituationsHtml(1, 0); });
